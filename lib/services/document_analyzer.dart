@@ -99,6 +99,62 @@ class DocumentAnalyzer {
     );
   }
 
+  /// Returns `true` when an image clearly contains a QR/barcode, MRZ zone, or
+  /// CCCD/Passport/VNeID text even though full decoding failed. Used to save
+  /// ONLY unreadable document/code captures while skipping empty/unrelated shots.
+  static bool looksLikeDocumentOrCode({
+    required String ocrText,
+    required int barcodeCount,
+    bool hasVneidEncryptedQr = false,
+  }) {
+    if (hasVneidEncryptedQr || barcodeCount > 0) return true;
+
+    final trimmed = ocrText.trim();
+    if (trimmed.isEmpty) return false;
+
+    final upper = trimmed.toUpperCase();
+    // MRZ chevrons / machine-readable zone artifacts
+    if (upper.contains('<<') ||
+        upper.contains('«') ||
+        upper.contains('‹') ||
+        RegExp(r'\b(?:IDVNM|P<[A-Z]{3}|PM[A-Z]{3})\b').hasMatch(upper)) {
+      return true;
+    }
+
+    // 9-to-12-digit ID / CCCD-like number visible on card
+    if (RegExp(r'\b\d{9,12}\b').hasMatch(upper)) {
+      return true;
+    }
+
+    final lower = trimmed.toLowerCase();
+    const keywords = [
+      'passport',
+      'hộ chiếu',
+      'ho chieu',
+      'căn cước',
+      'can cuoc',
+      'citizen identity',
+      'họ và tên',
+      'ho va ten',
+      'full name',
+      'ngày sinh',
+      'ngay sinh',
+      'date of birth',
+      'nơi thường trú',
+      'noi thuong tru',
+      'place of residence',
+      'có giá trị đến',
+      'date of expiry',
+      'cộng hòa xã hội',
+      'socialist republic',
+      'vneid',
+    ];
+    for (final kw in keywords) {
+      if (lower.contains(kw)) return true;
+    }
+    return false;
+  }
+
   static String decodeBarcodeText(Barcode barcode) {
     final bytes = barcode.rawBytes;
     if (bytes != null && bytes.isNotEmpty) {

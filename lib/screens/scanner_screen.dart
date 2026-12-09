@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:google_mlkit_barcode_scanning/google_mlkit_barcode_scanning.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:intl/intl.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../models/auth_session.dart';
@@ -46,6 +47,8 @@ class _ScannerScreenState extends State<ScannerScreen>
   late final AnimationController _laserController;
 
   static const int _autoCaptureTimeoutSeconds = 15;
+  static const MethodChannel _nativeChannel =
+      MethodChannel('com.vietsage.vietsage_scan/updater');
 
   bool _isInitializing = true;
   bool _isCameraInitInProgress = false;
@@ -439,6 +442,12 @@ class _ScannerScreenState extends State<ScannerScreen>
   /// Auto-captures a high-resolution still photo when live scanning hasn't
   /// decoded a document within 15 seconds (or when triggered manually), then
   /// runs full QR + MRZ + VNeID OCR on the sharp captured image.
+  ///
+  /// Storage policy:
+  /// - Scanned successfully -> SKIP saving photo.
+  /// - No code / no document in frame -> SKIP saving photo.
+  /// - Has code / ID / Passport in frame BUT failed to decode -> SAVE photo to
+  ///   device Gallery (`Pictures/VietSageScan`).
   Future<void> _captureAndAnalyzeStillPhoto({required bool isAutomatic}) async {
     final ctrl = _cameraController;
     if (_isCapturingPhoto ||
@@ -456,6 +465,9 @@ class _ScannerScreenState extends State<ScannerScreen>
 
     File? tempFile;
     ScanRecord? detectedRecord;
+    bool hasUnreadableCodeOrDoc = false;
+    String? savedGalleryPath;
+
     try {
       if (ctrl.value.isStreamingImages) {
         await ctrl.stopImageStream();
@@ -473,11 +485,14 @@ class _ScannerScreenState extends State<ScannerScreen>
       tempFile = File(xfile.path);
 
       final inputImage = InputImage.fromFilePath(xfile.path);
-      detectedRecord = await _analyzeInputImage(
-        inputImage,
-        isLiveStream: false,
-        fromGallery: false,
-      );
+      final inspection = await _analyzeStillCapture(inputImage);
+      detectedRecord = inspection.record;
+      hasUnreadableCodeOrDoc = inspection.hasUnreadableCodeOrDoc;
+
+      // Save ONLY when a code/document is detected in the photo but unreadable.
+      if (detectedRecord == null && hasUnreadableCodeOrDoc) {
+        savedGalleryPath = await _savePhotoToDeviceGallery(xfile.path);
+      }
     } catch (e) {
       debugPrint('VietSageScan still photo capture error: $e');
       if (mounted) {
@@ -516,12 +531,95 @@ class _ScannerScreenState extends State<ScannerScreen>
 
     if (detectedRecord != null) {
       await _handleScanDetected(detectedRecord);
-    } else {
+    } else if (hasUnreadableCodeOrDoc) {
       _showLiveNotice(
-        isAutomatic
-            ? 'Đã tự chụp ảnh sau 15s nhưng chưa đọc được mã. Hãy đưa rõ giấy tờ vào khung!'
-            : 'Chưa đọc được mã trong ảnh vừa chụp. Hãy giữ chắc tay và thử lại!',
+        savedGalleryPath != null
+            ? 'Có mã nhưng chưa đọc được • Đã lưu ảnh vào Thư viện (Pictures/VietSageScan)'
+            : 'Có mã nhưng chưa đọc được. Hãy đưa rõ giấy tờ vào khung!',
       );
+    } else if (!isAutomatic) {
+      _showLiveNotice('Không phát hiện mã hay giấy tờ trong khung hình.');
+    }
+  }
+
+  /// Runs QR + MRZ + OCR on a high-res still photo and reports whether an
+  /// unreadable code/document was present when full parsing returns `null`.
+  Future<({ScanRecord? record, bool hasUnreadableCodeOrDoc})>
+      _analyzeStillCapture(InputImage inputImage) async {
+    Barcode? fallbackBarcode;
+    bool hasVneidEncryptedQr = false;
+
+    final barcodes = await _barcodeScanner.processImage(inputImage);
+    for (final barcode in barcodes) {
+      final raw = DocumentAnalyzer.decodeBarcodeText(barcode).trim();
+      if (raw.isEmpty) continue;
+
+      final result = CccdQrParser.parse(raw);
+      if (result.status == CccdQrStatus.success && result.record != null) {
+        return (record: result.record, hasUnreadableCodeOrDoc: false);
+      } else if (result.status == CccdQrStatus.vneidEncryptedQr) {
+        hasVneidEncryptedQr = true;
+        continue;
+      }
+      fallbackBarcode ??= barcode;
+    }
+
+    final recognized = await _textRecognizer.processImage(inputImage);
+    final stitchedText = DocumentAnalyzer.extractStitchedOcrText(recognized);
+    if (stitchedText.trim().isNotEmpty) {
+      final mrzRecord = MrzParser.parseFromOcrText(
+        stitchedText,
+        allowPassport: true,
+        allowIdCard: true,
+      );
+      if (mrzRecord != null) {
+        return (record: mrzRecord, hasUnreadableCodeOrDoc: false);
+      }
+
+      final ocrRecord = VneidOcrParser.parseFromOcrText(recognized.text);
+      if (ocrRecord != null) {
+        return (record: ocrRecord, hasUnreadableCodeOrDoc: false);
+      }
+    }
+
+    if (fallbackBarcode != null) {
+      final raw = DocumentAnalyzer.decodeBarcodeText(fallbackBarcode).trim();
+      if (raw.isNotEmpty) {
+        return (
+          record: DocumentAnalyzer.buildGenericBarcodeRecord(
+            raw: raw,
+            format: fallbackBarcode.format,
+            isLiveStream: true,
+          ),
+          hasUnreadableCodeOrDoc: false,
+        );
+      }
+    }
+
+    final looksLikeDoc = DocumentAnalyzer.looksLikeDocumentOrCode(
+      ocrText: '$stitchedText\n${recognized.text}',
+      barcodeCount: barcodes.length,
+      hasVneidEncryptedQr: hasVneidEncryptedQr,
+    );
+    return (record: null, hasUnreadableCodeOrDoc: looksLikeDoc);
+  }
+
+  Future<String?> _savePhotoToDeviceGallery(String tempImagePath) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final stamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
+      final fileName = 'VietSageScan_$stamp.jpg';
+      final saved = await _nativeChannel.invokeMethod<String>(
+        'saveImageToGallery',
+        {
+          'path': tempImagePath,
+          'fileName': fileName,
+        },
+      );
+      return saved;
+    } catch (e) {
+      debugPrint('VietSageScan saveImageToGallery error: $e');
+      return null;
     }
   }
 

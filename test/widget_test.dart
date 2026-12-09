@@ -1080,4 +1080,53 @@ Có giá trị đến: 14/06/2032
       expect(result.latestRelease!.notes, contains('Sửa lỗi quét hộ chiếu'));
     });
   });
+
+  group('DocumentAnalyzer.looksLikeDocumentOrCode', () {
+    test('returns true only when image contains a code, MRZ, or ID document', () {
+      // No code / blank / unrelated scene -> skip saving
+      expect(
+        DocumentAnalyzer.looksLikeDocumentOrCode(ocrText: '', barcodeCount: 0),
+        isFalse,
+      );
+      expect(
+        DocumentAnalyzer.looksLikeDocumentOrCode(
+          ocrText: 'Ban le tan khach san',
+          barcodeCount: 0,
+        ),
+        isFalse,
+      );
+
+      // Has barcode/QR or encrypted VNeID QR -> save
+      expect(
+        DocumentAnalyzer.looksLikeDocumentOrCode(ocrText: '', barcodeCount: 1),
+        isTrue,
+      );
+      expect(
+        DocumentAnalyzer.looksLikeDocumentOrCode(
+          ocrText: '',
+          barcodeCount: 0,
+          hasVneidEncryptedQr: true,
+        ),
+        isTrue,
+      );
+
+      // Blurry Passport / CCCD MRZ -> save
+      expect(
+        DocumentAnalyzer.looksLikeDocumentOrCode(
+          ocrText: 'PASSPORT\nP<VNMTA<<THI<<<',
+          barcodeCount: 0,
+        ),
+        isTrue,
+      );
+
+      // Blurry CCCD front text -> save
+      expect(
+        DocumentAnalyzer.looksLikeDocumentOrCode(
+          ocrText: 'CĂN CƯỚC CÔNG DÂN\nHọ và tên:',
+          barcodeCount: 0,
+        ),
+        isTrue,
+      );
+    });
+  });
 }
