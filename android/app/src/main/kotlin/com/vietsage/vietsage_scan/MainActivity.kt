@@ -128,7 +128,7 @@ class MainActivity : FlutterActivity() {
 
     private fun saveImageToPictures(srcFile: File, fileName: String): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val relativePath = "${Environment.DIRECTORY_PICTURES}/$GALLERY_ALBUM"
+            val relativePath = "${Environment.DIRECTORY_DCIM}/$GALLERY_ALBUM"
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
@@ -155,7 +155,7 @@ class MainActivity : FlutterActivity() {
                 throw e
             }
         } else {
-            val baseDir = getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: filesDir
+            val baseDir = getExternalFilesDir(Environment.DIRECTORY_DCIM) ?: filesDir
             val albumDir = File(baseDir, GALLERY_ALBUM)
             if (!albumDir.exists()) albumDir.mkdirs()
             val destFile = File(albumDir, fileName)

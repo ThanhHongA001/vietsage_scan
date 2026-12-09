@@ -117,36 +117,66 @@ class DocumentAnalyzer {
     if (upper.contains('<<') ||
         upper.contains('«') ||
         upper.contains('‹') ||
-        RegExp(r'\b(?:IDVNM|P<[A-Z]{3}|PM[A-Z]{3})\b').hasMatch(upper)) {
+        RegExp(r'<{2,}').hasMatch(upper) ||
+        RegExp(r'\b(?:IDVNM|P<[A-Z]{2,3}|PM[A-Z]{2,3})\b').hasMatch(upper)) {
       return true;
     }
 
-    // 9-to-12-digit ID / CCCD-like number visible on card
-    if (RegExp(r'\b\d{9,12}\b').hasMatch(upper)) {
+    // 8-to-12-digit ID / CCCD number, passport number (e.g. C7781258, EG3688804),
+    // or calendar date (dd/mm/yyyy) typical on ID cards & passports.
+    if (RegExp(r'\b\d{8,12}\b').hasMatch(upper) ||
+        RegExp(r'\b[A-Z]{1,2}\d{7,8}\b').hasMatch(upper) ||
+        RegExp(r'\b[0-3]\d[/.\-][0-1]\d[/.\-](?:19|20)\d{2}\b').hasMatch(upper)) {
       return true;
     }
 
     final lower = trimmed.toLowerCase();
     const keywords = [
       'passport',
+      'passp0rt',
       'hộ chiếu',
       'ho chieu',
       'căn cước',
       'can cuoc',
-      'citizen identity',
+      'cmnd',
+      'chứng minh',
+      'chung minh',
+      'citizen',
+      'identity',
       'họ và tên',
       'ho va ten',
       'full name',
+      'surname',
+      'given name',
       'ngày sinh',
       'ngay sinh',
       'date of birth',
+      'giới tính',
+      'gioi tinh',
+      'quốc tịch',
+      'quoc tich',
+      'nationality',
       'nơi thường trú',
       'noi thuong tru',
+      'quê quán',
+      'que quan',
       'place of residence',
-      'có giá trị đến',
+      'place of origin',
+      'có giá trị',
+      'co gia tri',
       'date of expiry',
-      'cộng hòa xã hội',
-      'socialist republic',
+      'ngày cấp',
+      'ngay cap',
+      'date of issue',
+      'cộng hòa',
+      'cong hoa',
+      'độc lập',
+      'doc lap',
+      'việt nam',
+      'viet nam',
+      'vietnam',
+      'socialist',
+      'republic',
       'vneid',
     ];
     for (final kw in keywords) {

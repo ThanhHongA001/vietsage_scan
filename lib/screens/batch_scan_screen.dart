@@ -7,6 +7,7 @@ import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
 
+import '../models/auth_session.dart';
 import '../models/scan_record.dart';
 import '../services/database_service.dart';
 import '../services/document_analyzer.dart';
@@ -54,12 +55,16 @@ class BatchScanScreen extends StatefulWidget {
     this.pickImages,
     this.analyzeFile,
     this.insertRecord,
+    this.insertRecordResult,
+    this.apiService,
   });
 
   final VoidCallback onRecordsSaved;
   final Future<List<XFile>> Function()? pickImages;
   final Future<ImageAnalysisResult> Function(String filePath)? analyzeFile;
   final Future<ScanRecord> Function(ScanRecord record)? insertRecord;
+  final Future<InsertScanResult> Function(ScanRecord record)? insertRecordResult;
+  final VietSageApiService? apiService;
 
   @override
   State<BatchScanScreen> createState() => _BatchScanScreenState();
@@ -80,9 +85,15 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
   bool _isPushingBatch = false;
   bool _skipDuplicates = true;
 
+  MobilePushResult? _lastPushResult;
+  int _lastPushedGuestCount = 0;
+
   int _totalImagesQueued = 0;
   int _processedImagesCount = 0;
   _BatchResultFilter _filter = _BatchResultFilter.all;
+
+  VietSageApiService get _api =>
+      widget.apiService ?? VietSageApiService.instance;
 
   @override
   void initState() {
@@ -102,6 +113,10 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
   }
 
   Future<InsertScanResult> _persistRecord(ScanRecord record) async {
+    final resultInserter = widget.insertRecordResult;
+    if (resultInserter != null) {
+      return resultInserter(record);
+    }
     final inserter = widget.insertRecord;
     if (inserter != null) {
       final saved = await inserter(record);
@@ -157,6 +172,29 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
         return true;
       }).toList();
 
+  /// Unique identity documents (`cccd` / `passport`) to push to PC Check-in Box.
+  /// Deduplicates within the batch itself, while still including guests that
+  /// were already saved in local SQLite history earlier today.
+  List<ScanRecord> _collectUniquePushableRecords(
+    Iterable<BatchScanItem> items, {
+    Set<String>? excludeKeys,
+  }) {
+    final seen = <String>{...?excludeKeys};
+    final records = <ScanRecord>[];
+    for (final item in items) {
+      final rec = item.record;
+      if (item.status != BatchItemStatus.success || rec == null) continue;
+      if (rec.documentType == DocumentType.barcode) continue;
+      final key = item.dedupeKey;
+      if (rec.documentNumber.trim().isNotEmpty && !seen.add(key)) continue;
+      records.add(rec);
+    }
+    return records;
+  }
+
+  List<ScanRecord> get _pushableRecords =>
+      _collectUniquePushableRecords(_items);
+
   List<BatchScanItem> get _filteredItems {
     switch (_filter) {
       case _BatchResultFilter.all:
@@ -193,12 +231,23 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
           if (item.status == BatchItemStatus.success && item.dedupeKey.isNotEmpty)
             item.dedupeKey,
     };
+    final existingPushKeys = <String>{
+      if (append)
+        for (final item in _items)
+          if (item.status == BatchItemStatus.success &&
+              item.record != null &&
+              item.record!.documentType != DocumentType.barcode &&
+              item.record!.documentNumber.trim().isNotEmpty)
+            item.dedupeKey,
+    };
 
     setState(() {
       if (!append) {
         _items.clear();
         _processedImagePaths.clear();
         _filter = _BatchResultFilter.all;
+        _lastPushResult = null;
+        _lastPushedGuestCount = 0;
       }
       _isScanning = true;
       _cancelRequested = false;
@@ -207,6 +256,7 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
     });
 
     int autoSavedCount = 0;
+    final newItemsThisRun = <BatchScanItem>[];
 
     for (final xfile in picked) {
       if (_cancelRequested || !mounted) break;
@@ -264,6 +314,7 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
             );
           }
 
+          newItemsThisRun.addAll(newItems);
           if (!mounted) break;
           setState(() {
             _items.addAll(newItems);
@@ -311,6 +362,21 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
       });
       if (autoSavedCount > 0) {
         widget.onRecordsSaved();
+      }
+
+      final recordsToAutoPush = _api.isLoggedIn
+          ? _collectUniquePushableRecords(
+              append ? newItemsThisRun : _items,
+              excludeKeys: append ? existingPushKeys : null,
+            )
+          : const <ScanRecord>[];
+
+      if (recordsToAutoPush.isNotEmpty) {
+        await _pushBatchToPc(
+          recordsOverride: recordsToAutoPush,
+          isAuto: true,
+        );
+      } else if (autoSavedCount > 0) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
@@ -380,46 +446,81 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
     }
   }
 
-  Future<void> _pushBatchToPc() async {
-    final records = _exportableItems.map((e) => e.record!).toList();
-    if (records.isEmpty || _isPushingBatch) return;
-    setState(() => _isPushingBatch = true);
+  Future<void> _pushBatchToPc({
+    List<ScanRecord>? recordsOverride,
+    bool isAuto = false,
+  }) async {
+    final records = recordsOverride ?? _pushableRecords;
+    if (records.isEmpty || _isPushingBatch || !_api.isLoggedIn) return;
+    setState(() {
+      _isPushingBatch = true;
+      _lastPushedGuestCount = records.length;
+    });
     try {
-      final res = await VietSageApiService.instance.pushBatchRecords(records);
+      final res = await _api.pushBatchRecords(records);
       if (!mounted) return;
+      setState(() {
+        _isPushingBatch = false;
+        _lastPushResult = res;
+      });
       if (res.delivered) {
         await HapticFeedback.mediumImpact();
         if (!mounted) return;
+        final pushedCount =
+            res.guestCount > 0 ? res.guestCount : records.length;
         final target = (res.targetLabel != null && res.targetLabel!.isNotEmpty)
             ? res.targetLabel!
             : 'Box Check-in PC';
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Đã đẩy ${res.deliveredCount} khách vào $target!',
+              'Đã đẩy $pushedCount khách vào $target!',
             ),
             backgroundColor: const Color(0xFF0F766E),
           ),
         );
-      } else if (res.isNoActiveCheckInBox) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Máy tính chưa mở hộp Check-in. Hãy mở phòng trên PC rồi bấm Đẩy lên PC lại.',
+      } else if (!isAuto) {
+        if (res.isNoActiveCheckInBox) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Máy tính chưa mở hộp Check-in. Hãy mở phòng trên PC rồi bấm Gửi lại.',
+              ),
+              backgroundColor: Color(0xFFD97706),
             ),
-            backgroundColor: Color(0xFFD97706),
-          ),
-        );
-      } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(res.errorMessage ?? 'Không thể đẩy dữ liệu lên PC.'),
-            backgroundColor: Colors.red.shade700,
-          ),
-        );
+          );
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(res.errorMessage ?? 'Không thể đẩy dữ liệu lên PC.'),
+              backgroundColor: Colors.red.shade700,
+            ),
+          );
+        }
       }
     } finally {
-      if (mounted) setState(() => _isPushingBatch = false);
+      if (mounted && _isPushingBatch) {
+        setState(() => _isPushingBatch = false);
+      }
+    }
+  }
+
+  static String _bcaFieldLabel(String field) {
+    switch (field) {
+      case 'displayName':
+        return 'Họ và tên';
+      case 'identityNumber':
+        return 'Số giấy tờ';
+      case 'dateOfBirth':
+        return 'Ngày sinh';
+      case 'gender':
+        return 'Giới tính';
+      case 'nationality':
+        return 'Quốc tịch';
+      case 'residencePlace':
+        return 'Nơi cư trú';
+      default:
+        return field;
     }
   }
 
@@ -497,6 +598,10 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
     setState(() {
       _items.remove(item);
       _recomputeDuplicates();
+      if (_pushableRecords.isEmpty) {
+        _lastPushResult = null;
+        _lastPushedGuestCount = 0;
+      }
     });
   }
 
@@ -507,6 +612,8 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
       _totalImagesQueued = 0;
       _processedImagesCount = 0;
       _filter = _BatchResultFilter.all;
+      _lastPushResult = null;
+      _lastPushedGuestCount = 0;
     });
   }
 
@@ -514,8 +621,12 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
   Widget build(BuildContext context) {
     final hasItems = _items.isNotEmpty;
     final exportableCount = _exportableItems.length;
+    final pushableCount = _pushableRecords.length;
     final unsavedCount =
         _exportableItems.where((e) => !e.isSavedToHistory).length;
+    final showPushBanner = !_isScanning &&
+        _api.isLoggedIn &&
+        (_isPushingBatch || _lastPushResult != null || pushableCount > 0);
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
@@ -526,7 +637,7 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
         ),
         actions: [
           if (hasItems && !_isScanning) ...[
-            if (VietSageApiService.instance.isLoggedIn && exportableCount > 0)
+            if (_api.isLoggedIn && pushableCount > 0)
               IconButton(
                 tooltip: 'Đẩy cả đoàn lên Box Check-in PC',
                 onPressed: _isPushingBatch ? null : _pushBatchToPc,
@@ -558,6 +669,7 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
         children: [
           if (_isScanning) _buildProgressBanner(),
           if (hasItems) _buildSummaryHeader(),
+          if (showPushBanner) _buildPcPushStatusBanner(pushableCount),
           Expanded(
             child: !hasItems && !_isScanning
                 ? _buildEmptyState()
@@ -570,6 +682,249 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
             ),
         ],
       ),
+    );
+  }
+
+  Widget _buildPcPushStatusBanner(int pushableCount) {
+    const brandTeal = Color(0xFF0F766E);
+    final count = pushableCount > 0 ? pushableCount : _lastPushedGuestCount;
+
+    Widget card;
+    if (_isPushingBatch) {
+      card = Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: Colors.grey.shade200),
+        ),
+        child: Row(
+          children: [
+            const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(
+                strokeWidth: 2.2,
+                color: brandTeal,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                'Đang tự đẩy $_lastPushedGuestCount khách lên Box Check-in PC...',
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xFF334155),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    } else {
+      final res = _lastPushResult;
+      if (res == null) {
+        card = Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.grey.shade200),
+          ),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.send_to_mobile_rounded,
+                size: 20,
+                color: brandTeal,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Đẩy $count khách lên Box Check-in PC',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFF334155),
+                  ),
+                ),
+              ),
+              FilledButton.tonal(
+                onPressed: _pushBatchToPc,
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                child: const Text('Đẩy lên PC'),
+              ),
+            ],
+          ),
+        );
+      } else if (res.delivered) {
+        final target = (res.targetLabel != null && res.targetLabel!.isNotEmpty)
+            ? res.targetLabel!
+            : 'Box Check-in PC';
+        final pushedCount = res.guestCount > 0
+            ? res.guestCount
+            : (_lastPushedGuestCount > 0 ? _lastPushedGuestCount : count);
+        final missingLabels =
+            res.missingBcaFields.map(_bcaFieldLabel).toList();
+        card = Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF0FDF4),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFF86EFAC)),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Padding(
+                padding: EdgeInsets.only(top: 1),
+                child: Icon(
+                  Icons.check_circle_rounded,
+                  size: 20,
+                  color: Color(0xFF15803D),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Đã đẩy $pushedCount khách vào $target',
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF14532D),
+                      ),
+                    ),
+                    if (missingLabels.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        'Trên PC cần bổ sung: ${missingLabels.join(', ')}',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.amber.shade900,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (pushableCount > 0)
+                TextButton(
+                  onPressed: _pushBatchToPc,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: const Color(0xFF15803D),
+                  ),
+                  child: const Text('Gửi lại'),
+                ),
+            ],
+          ),
+        );
+      } else if (res.isNoActiveCheckInBox) {
+        card = Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xFFFFFBEB),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFFFCD34D)),
+          ),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.desktop_access_disabled_rounded,
+                size: 20,
+                color: Color(0xFFB45309),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Máy tính chưa mở hộp Check-in',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF92400E),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Mở phòng trên PC rồi bấm Gửi lại ($count khách).',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFFB45309),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (pushableCount > 0) ...[
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: _pushBatchToPc,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFFD97706),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  child: const Text('Gửi lại'),
+                ),
+              ],
+            ],
+          ),
+        );
+      } else {
+        card = Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: Colors.red.shade50,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.red.shade200),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                Icons.warning_amber_rounded,
+                size: 20,
+                color: Colors.red.shade700,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  res.errorMessage ?? 'Chưa đẩy được dữ liệu lên máy tính.',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.red.shade800,
+                  ),
+                ),
+              ),
+              if (pushableCount > 0) ...[
+                const SizedBox(width: 6),
+                TextButton(
+                  onPressed: _pushBatchToPc,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: Colors.red.shade700,
+                  ),
+                  child: const Text('Thử gửi lại'),
+                ),
+              ],
+            ],
+          ),
+        );
+      }
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+      child: card,
     );
   }
 
@@ -614,7 +969,7 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
               ),
               const SizedBox(height: 10),
               Text(
-                'Chọn nhiều ảnh cùng lúc từ thư viện. Hệ thống sẽ tự động quét toàn bộ mã QR, CCCD / VNeID, Hộ chiếu & mã vạch, tự động lưu vào Lịch sử và hỗ trợ xuất Excel.',
+                'Chọn nhiều ảnh cùng lúc từ thư viện. Hệ thống sẽ tự động quét CCCD / VNeID, Hộ chiếu & mã QR, tự động lưu vào Lịch sử và đẩy thẳng lên Box Check-in PC.',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 13.5,
@@ -1125,7 +1480,7 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
               if (value == 'pick_new') _pickAndScanImages(append: false);
             },
             itemBuilder: (_) => [
-              if (VietSageApiService.instance.isLoggedIn)
+              if (_api.isLoggedIn && _pushableRecords.isNotEmpty)
                 const PopupMenuItem(
                   value: 'push_pc',
                   child: ListTile(

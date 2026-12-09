@@ -46,7 +46,8 @@ class _ScannerScreenState extends State<ScannerScreen>
   late final TextRecognizer _textRecognizer;
   late final AnimationController _laserController;
 
-  static const int _autoCaptureTimeoutSeconds = 15;
+  static const int _autoCaptureHoldMs = 2500;
+  static const int _autoCaptureCooldownSeconds = 8;
   static const MethodChannel _nativeChannel =
       MethodChannel('com.vietsage.vietsage_scan/updater');
 
@@ -59,13 +60,14 @@ class _ScannerScreenState extends State<ScannerScreen>
   bool _isResultScreenOpen = false;
   bool _isPickingImage = false;
   bool _isCapturingPhoto = false;
-  int _scanIdleSeconds = 0;
   String? _errorMessage;
   String? _liveNotice;
   Timer? _noticeTimer;
-  Timer? _autoCaptureTicker;
 
   DateTime _lastFrameAnalyzedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime? _docDetectedSince;
+  int _nonDocFrames = 0;
+  DateTime _lastAutoCapturedUnreadableAt = DateTime.fromMillisecondsSinceEpoch(0);
   String? _lastScannedKey;
   DateTime _lastScannedAt = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -118,7 +120,6 @@ class _ScannerScreenState extends State<ScannerScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _noticeTimer?.cancel();
-    _stopAutoCaptureTimer();
     _laserController.dispose();
     _disposeCamera();
     _barcodeScanner.close();
@@ -126,40 +127,17 @@ class _ScannerScreenState extends State<ScannerScreen>
     super.dispose();
   }
 
-  void _startAutoCaptureTimer() {
-    _autoCaptureTicker?.cancel();
-    _scanIdleSeconds = 0;
-    _autoCaptureTicker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!mounted ||
-          !widget.isActive ||
-          _isResultScreenOpen ||
-          _isPickingImage ||
-          _isCapturingPhoto ||
-          _cameraController == null ||
-          !_cameraController!.value.isInitialized) {
-        return;
-      }
-
-      _scanIdleSeconds++;
-      if (_scanIdleSeconds >= _autoCaptureTimeoutSeconds) {
-        _scanIdleSeconds = 0;
-        _captureAndAnalyzeStillPhoto(isAutomatic: true);
-      } else if (_scanIdleSeconds >= _autoCaptureTimeoutSeconds - 5) {
-        setState(() {});
-      }
-    });
+  bool _isIdentityDocument(ScanRecord record) {
+    return record.documentType == DocumentType.cccd ||
+        record.documentType == DocumentType.passport;
   }
 
-  void _stopAutoCaptureTimer() {
-    _autoCaptureTicker?.cancel();
-    _autoCaptureTicker = null;
-    _scanIdleSeconds = 0;
-  }
-
-  void _resetAutoCaptureCountdown() {
-    if (_scanIdleSeconds != 0) {
-      _scanIdleSeconds = 0;
-      if (mounted) setState(() {});
+  void _clearDocumentDetectionState({bool notify = true}) {
+    final hadDoc = _docDetectedSince != null;
+    _docDetectedSince = null;
+    _nonDocFrames = 0;
+    if (notify && hadDoc && mounted) {
+      setState(() {});
     }
   }
 
@@ -241,13 +219,12 @@ class _ScannerScreenState extends State<ScannerScreen>
       _cameraController = controller;
 
       await controller.startImageStream(_onCameraFrame);
-      _startAutoCaptureTimer();
+      _clearDocumentDetectionState(notify: false);
 
       if (mounted) {
         setState(() {
           _isInitializing = false;
           _torchOn = false;
-          _scanIdleSeconds = 0;
         });
       }
     } catch (e) {
@@ -264,7 +241,7 @@ class _ScannerScreenState extends State<ScannerScreen>
   }
 
   Future<void> _disposeCamera() async {
-    _stopAutoCaptureTimer();
+    _clearDocumentDetectionState(notify: false);
     final ctrl = _cameraController;
     _cameraController = null;
     if (ctrl != null) {
@@ -306,6 +283,9 @@ class _ScannerScreenState extends State<ScannerScreen>
     _lastFrameAnalyzedAt = now;
     _isProcessingFrame = true;
 
+    ScanRecord? decodedRecord;
+    bool triggerAutoCapture = false;
+
     try {
       final inputImage = CameraInputConverter.fromCameraImage(
         image: image,
@@ -314,7 +294,9 @@ class _ScannerScreenState extends State<ScannerScreen>
       );
       if (inputImage == null) return;
 
-      final record = await _analyzeInputImage(inputImage, isLiveStream: true);
+      final analysis = await _analyzeInputImage(inputImage, isLiveStream: true);
+      final record = analysis.record;
+
       if (record != null && mounted && !_isResultScreenOpen) {
         final dedupeKey = '${record.documentType.code}:${record.documentNumber}';
         if (_lastScannedKey == dedupeKey &&
@@ -327,13 +309,55 @@ class _ScannerScreenState extends State<ScannerScreen>
         _pendingMrzDocNumber = null;
         _pendingMrzSameDocCount = 0;
         _pendingOcrSignature = null;
+        _clearDocumentDetectionState();
 
-        await _handleScanDetected(record);
+        // Lock out further camera frames before releasing _isProcessingFrame.
+        _isResultScreenOpen = true;
+        decodedRecord = record;
+      } else if (analysis.seesDocument && mounted && !_isResultScreenOpen) {
+        final frameNow = DateTime.now();
+        _nonDocFrames = 0;
+        if (_docDetectedSince == null) {
+          _docDetectedSince = frameNow;
+          setState(() {});
+        } else {
+          final heldMs = frameNow.difference(_docDetectedSince!).inMilliseconds;
+          final sinceLastAutoSec =
+              frameNow.difference(_lastAutoCapturedUnreadableAt).inSeconds;
+          if (heldMs >= _autoCaptureHoldMs &&
+              sinceLastAutoSec >= _autoCaptureCooldownSeconds) {
+            _docDetectedSince = null;
+            _lastAutoCapturedUnreadableAt = frameNow;
+            triggerAutoCapture = true;
+          }
+        }
+      } else if (mounted && _docDetectedSince != null) {
+        _nonDocFrames++;
+        if (_nonDocFrames >= 3) {
+          _clearDocumentDetectionState();
+        }
       }
     } catch (e) {
       debugPrint('VietSageScan frame error: $e');
     } finally {
       _isProcessingFrame = false;
+    }
+
+    if (decodedRecord != null) {
+      await HapticFeedback.heavyImpact();
+      SystemSound.play(SystemSoundType.click);
+      if (_isIdentityDocument(decodedRecord)) {
+        await _captureAndSaveLivePhoto(
+          documentNumber: decodedRecord.documentNumber,
+        );
+      }
+      if (!mounted) {
+        _isResultScreenOpen = false;
+        return;
+      }
+      await _handleScanDetected(decodedRecord, feedbackAlreadyPlayed: true);
+    } else if (triggerAutoCapture) {
+      await _captureAndAnalyzeStillPhoto(isAutomatic: true);
     }
   }
 
@@ -342,12 +366,16 @@ class _ScannerScreenState extends State<ScannerScreen>
   /// 2. ICAO 9303 MRZ (Passport TD3 2-line + CCCD back TD1 3-line)
   /// 3. VNeID / CCCD Live OCR fallback
   /// 4. Any 1D / 2D Barcode or generic QR code
-  Future<ScanRecord?> _analyzeInputImage(
+  ///
+  /// Also reports `seesDocument: true` whenever the frame clearly contains a
+  /// CCCD, VNeID, or Passport (even if decoding has not succeeded yet).
+  Future<({ScanRecord? record, bool seesDocument})> _analyzeInputImage(
     InputImage inputImage, {
     required bool isLiveStream,
     bool fromGallery = false,
   }) async {
     Barcode? fallbackBarcode;
+    bool hasVneidEncryptedQr = false;
 
     // 1. Scan ALL QR codes & 1D/2D Barcodes first
     final barcodes = await _barcodeScanner.processImage(inputImage);
@@ -357,12 +385,15 @@ class _ScannerScreenState extends State<ScannerScreen>
 
       final result = CccdQrParser.parse(raw);
       if (result.status == CccdQrStatus.success && result.record != null) {
-        return fromGallery
+        final rec = fromGallery
             ? result.record!.copyWith(scanSource: ScanSource.gallery)
             : result.record;
-      } else if (result.status == CccdQrStatus.vneidEncryptedQr &&
-          result.message != null) {
-        _showLiveNotice(result.message!);
+        return (record: rec, seesDocument: true);
+      } else if (result.status == CccdQrStatus.vneidEncryptedQr) {
+        hasVneidEncryptedQr = true;
+        if (isLiveStream && result.message != null) {
+          _showLiveNotice(result.message!);
+        }
         continue;
       }
 
@@ -380,16 +411,17 @@ class _ScannerScreenState extends State<ScannerScreen>
       );
       if (mrzRecord != null) {
         if (!isLiveStream) {
-          return fromGallery
+          final rec = fromGallery
               ? mrzRecord.copyWith(scanSource: ScanSource.gallery)
               : mrzRecord;
+          return (record: rec, seesDocument: true);
         }
         final sig = '${mrzRecord.documentNumber}|${mrzRecord.fullName}';
         if (_pendingMrzSignature == sig) {
           _pendingMrzSignature = null;
           _pendingMrzDocNumber = null;
           _pendingMrzSameDocCount = 0;
-          return mrzRecord;
+          return (record: mrzRecord, seesDocument: true);
         }
         if (_pendingMrzDocNumber == mrzRecord.documentNumber) {
           _pendingMrzSameDocCount++;
@@ -397,29 +429,31 @@ class _ScannerScreenState extends State<ScannerScreen>
             _pendingMrzSignature = null;
             _pendingMrzDocNumber = null;
             _pendingMrzSameDocCount = 0;
-            return mrzRecord;
+            return (record: mrzRecord, seesDocument: true);
           }
         } else {
           _pendingMrzDocNumber = mrzRecord.documentNumber;
           _pendingMrzSameDocCount = 1;
         }
         _pendingMrzSignature = sig;
-        return null;
+        return (record: null, seesDocument: true);
       }
 
       final ocrRecord = VneidOcrParser.parseFromOcrText(recognized.text);
       if (ocrRecord != null) {
         if (!isLiveStream) {
-          return fromGallery
+          final rec = fromGallery
               ? ocrRecord.copyWith(scanSource: ScanSource.gallery)
               : ocrRecord;
+          return (record: rec, seesDocument: true);
         }
         final sig = '${ocrRecord.documentNumber}|${ocrRecord.fullName}';
         if (_pendingOcrSignature == sig) {
           _pendingOcrSignature = null;
-          return ocrRecord;
+          return (record: ocrRecord, seesDocument: true);
         } else {
           _pendingOcrSignature = sig;
+          return (record: null, seesDocument: true);
         }
       }
     }
@@ -428,26 +462,92 @@ class _ScannerScreenState extends State<ScannerScreen>
     if (fallbackBarcode != null) {
       final raw = DocumentAnalyzer.decodeBarcodeText(fallbackBarcode).trim();
       if (raw.isNotEmpty) {
-        return DocumentAnalyzer.buildGenericBarcodeRecord(
+        final rec = DocumentAnalyzer.buildGenericBarcodeRecord(
           raw: raw,
           format: fallbackBarcode.format,
           isLiveStream: !fromGallery,
         );
+        return (record: rec, seesDocument: _isIdentityDocument(rec));
       }
     }
 
-    return null;
+    final looksLikeDoc = DocumentAnalyzer.looksLikeDocumentOrCode(
+      ocrText: '$stitchedText\n${recognized.text}',
+      barcodeCount: barcodes.length,
+      hasVneidEncryptedQr: hasVneidEncryptedQr,
+    );
+    return (record: null, seesDocument: looksLikeDoc);
   }
 
-  /// Auto-captures a high-resolution still photo when live scanning hasn't
-  /// decoded a document within 15 seconds (or when triggered manually), then
-  /// runs full QR + MRZ + VNeID OCR on the sharp captured image.
+  /// Captures and saves a crisp still photo to `DCIM/VietSageScan` right after
+  /// live stream decodes a CCCD / VNeID / Passport. Wrapped in try/catch so a
+  /// camera glitch never blocks opening the detail screen or pushing to Web.
+  Future<void> _captureAndSaveLivePhoto({String? documentNumber}) async {
+    final ctrl = _cameraController;
+    if (_isCapturingPhoto || ctrl == null || !ctrl.value.isInitialized) {
+      return;
+    }
+
+    if (mounted) {
+      setState(() => _isCapturingPhoto = true);
+    } else {
+      _isCapturingPhoto = true;
+    }
+
+    File? tempFile;
+    try {
+      if (ctrl.value.isStreamingImages) {
+        await ctrl.stopImageStream();
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      }
+      if (!mounted || !widget.isActive || _cameraController != ctrl) return;
+
+      final xfile = await ctrl.takePicture();
+      tempFile = File(xfile.path);
+      await _savePhotoToDeviceGallery(
+        xfile.path,
+        documentNumber: documentNumber,
+      );
+    } catch (e) {
+      debugPrint('VietSageScan live photo save error: $e');
+    } finally {
+      if (tempFile != null) {
+        try {
+          if (await tempFile.exists()) {
+            await tempFile.delete();
+          }
+        } catch (_) {}
+      }
+
+      if (mounted &&
+          widget.isActive &&
+          _cameraController == ctrl &&
+          ctrl.value.isInitialized &&
+          !ctrl.value.isStreamingImages) {
+        try {
+          await ctrl.startImageStream(_onCameraFrame);
+        } catch (e) {
+          debugPrint('VietSageScan restart stream after live save error: $e');
+        }
+      }
+
+      if (mounted) {
+        setState(() => _isCapturingPhoto = false);
+      } else {
+        _isCapturingPhoto = false;
+      }
+    }
+  }
+
+  /// Auto-captures a high-resolution still photo whenever a CCCD / VNeID /
+  /// Passport is detected in frame (or when the user taps `Chụp ảnh`).
   ///
-  /// Storage policy:
-  /// - Scanned successfully -> SKIP saving photo.
-  /// - No code / no document in frame -> SKIP saving photo.
-  /// - Has code / ID / Passport in frame BUT failed to decode -> SAVE photo to
-  ///   device Gallery (`Pictures/VietSageScan`).
+  /// Storage & flow policy:
+  /// - CCCD / VNeID / Passport decoded -> SAVE photo to `DCIM/VietSageScan`,
+  ///   open `ScanResultScreen`, and auto-push to VietSage Web.
+  /// - CCCD / VNeID / Passport detected but unreadable -> SAVE photo to
+  ///   `DCIM/VietSageScan` and show a confirmation banner.
+  /// - Empty / non-document frame -> SKIP saving photo.
   Future<void> _captureAndAnalyzeStillPhoto({required bool isAutomatic}) async {
     final ctrl = _cameraController;
     if (_isCapturingPhoto ||
@@ -460,17 +560,18 @@ class _ScannerScreenState extends State<ScannerScreen>
 
     setState(() {
       _isCapturingPhoto = true;
-      _scanIdleSeconds = 0;
     });
+    _clearDocumentDetectionState(notify: false);
 
     File? tempFile;
     ScanRecord? detectedRecord;
-    bool hasUnreadableCodeOrDoc = false;
+    bool seesDocument = false;
     String? savedGalleryPath;
 
     try {
       if (ctrl.value.isStreamingImages) {
         await ctrl.stopImageStream();
+        await Future<void>.delayed(const Duration(milliseconds: 120));
       }
       int waitCycles = 0;
       while (_isProcessingFrame && waitCycles < 15) {
@@ -485,18 +586,26 @@ class _ScannerScreenState extends State<ScannerScreen>
       tempFile = File(xfile.path);
 
       final inputImage = InputImage.fromFilePath(xfile.path);
-      final inspection = await _analyzeStillCapture(inputImage);
+      final inspection = await _analyzeInputImage(
+        inputImage,
+        isLiveStream: false,
+      );
       detectedRecord = inspection.record;
-      hasUnreadableCodeOrDoc = inspection.hasUnreadableCodeOrDoc;
+      seesDocument = inspection.seesDocument;
 
-      // Save ONLY when a code/document is detected in the photo but unreadable.
-      if (detectedRecord == null && hasUnreadableCodeOrDoc) {
-        savedGalleryPath = await _savePhotoToDeviceGallery(xfile.path);
+      final shouldSavePhoto =
+          (detectedRecord != null && _isIdentityDocument(detectedRecord)) ||
+              (detectedRecord == null && seesDocument);
+      if (shouldSavePhoto) {
+        savedGalleryPath = await _savePhotoToDeviceGallery(
+          xfile.path,
+          documentNumber: detectedRecord?.documentNumber,
+        );
       }
     } catch (e) {
       debugPrint('VietSageScan still photo capture error: $e');
       if (mounted) {
-        _showLiveNotice('Không thể chụp ảnh hỗ trợ lúc này, đang tiếp tục quét...');
+        _showLiveNotice('Chụp ảnh thất bại ($e). Đang tiếp tục quét...');
       }
     } finally {
       if (tempFile != null) {
@@ -522,7 +631,6 @@ class _ScannerScreenState extends State<ScannerScreen>
       if (mounted) {
         setState(() {
           _isCapturingPhoto = false;
-          _scanIdleSeconds = 0;
         });
       }
     }
@@ -531,84 +639,32 @@ class _ScannerScreenState extends State<ScannerScreen>
 
     if (detectedRecord != null) {
       await _handleScanDetected(detectedRecord);
-    } else if (hasUnreadableCodeOrDoc) {
+    } else if (seesDocument) {
       _showLiveNotice(
         savedGalleryPath != null
-            ? 'Có mã nhưng chưa đọc được • Đã lưu ảnh vào Thư viện (Pictures/VietSageScan)'
-            : 'Có mã nhưng chưa đọc được. Hãy đưa rõ giấy tờ vào khung!',
+            ? 'Không đọc được mã • Đã tự chụp & lưu ảnh vào Thư viện (DCIM/VietSageScan)'
+            : 'Phát hiện giấy tờ nhưng chưa đọc được mã (chưa lưu được ảnh vào máy).',
       );
     } else if (!isAutomatic) {
-      _showLiveNotice('Không phát hiện mã hay giấy tờ trong khung hình.');
-    }
-  }
-
-  /// Runs QR + MRZ + OCR on a high-res still photo and reports whether an
-  /// unreadable code/document was present when full parsing returns `null`.
-  Future<({ScanRecord? record, bool hasUnreadableCodeOrDoc})>
-      _analyzeStillCapture(InputImage inputImage) async {
-    Barcode? fallbackBarcode;
-    bool hasVneidEncryptedQr = false;
-
-    final barcodes = await _barcodeScanner.processImage(inputImage);
-    for (final barcode in barcodes) {
-      final raw = DocumentAnalyzer.decodeBarcodeText(barcode).trim();
-      if (raw.isEmpty) continue;
-
-      final result = CccdQrParser.parse(raw);
-      if (result.status == CccdQrStatus.success && result.record != null) {
-        return (record: result.record, hasUnreadableCodeOrDoc: false);
-      } else if (result.status == CccdQrStatus.vneidEncryptedQr) {
-        hasVneidEncryptedQr = true;
-        continue;
-      }
-      fallbackBarcode ??= barcode;
-    }
-
-    final recognized = await _textRecognizer.processImage(inputImage);
-    final stitchedText = DocumentAnalyzer.extractStitchedOcrText(recognized);
-    if (stitchedText.trim().isNotEmpty) {
-      final mrzRecord = MrzParser.parseFromOcrText(
-        stitchedText,
-        allowPassport: true,
-        allowIdCard: true,
+      _showLiveNotice(
+        'Không thấy CCCD, VNeID hay Hộ chiếu trong khung hình (không lưu ảnh).',
       );
-      if (mrzRecord != null) {
-        return (record: mrzRecord, hasUnreadableCodeOrDoc: false);
-      }
-
-      final ocrRecord = VneidOcrParser.parseFromOcrText(recognized.text);
-      if (ocrRecord != null) {
-        return (record: ocrRecord, hasUnreadableCodeOrDoc: false);
-      }
     }
-
-    if (fallbackBarcode != null) {
-      final raw = DocumentAnalyzer.decodeBarcodeText(fallbackBarcode).trim();
-      if (raw.isNotEmpty) {
-        return (
-          record: DocumentAnalyzer.buildGenericBarcodeRecord(
-            raw: raw,
-            format: fallbackBarcode.format,
-            isLiveStream: true,
-          ),
-          hasUnreadableCodeOrDoc: false,
-        );
-      }
-    }
-
-    final looksLikeDoc = DocumentAnalyzer.looksLikeDocumentOrCode(
-      ocrText: '$stitchedText\n${recognized.text}',
-      barcodeCount: barcodes.length,
-      hasVneidEncryptedQr: hasVneidEncryptedQr,
-    );
-    return (record: null, hasUnreadableCodeOrDoc: looksLikeDoc);
   }
 
-  Future<String?> _savePhotoToDeviceGallery(String tempImagePath) async {
+  Future<String?> _savePhotoToDeviceGallery(
+    String tempImagePath, {
+    String? documentNumber,
+  }) async {
     if (!Platform.isAndroid) return null;
     try {
       final stamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
-      final fileName = 'VietSageScan_$stamp.jpg';
+      final cleanDoc = (documentNumber ?? '')
+          .replaceAll(RegExp(r'[^A-Za-z0-9]'), '')
+          .toUpperCase();
+      final fileName = cleanDoc.isNotEmpty
+          ? 'VietSageScan_${cleanDoc}_$stamp.jpg'
+          : 'VietSageScan_$stamp.jpg';
       final saved = await _nativeChannel.invokeMethod<String>(
         'saveImageToGallery',
         {
@@ -624,12 +680,17 @@ class _ScannerScreenState extends State<ScannerScreen>
   }
 
   /// Auto-saves every new scan straight into SQLite history (at most once per
-  /// document per calendar day), then opens the detail screen.
-  Future<void> _handleScanDetected(ScanRecord record) async {
+  /// document per calendar day), then opens the detail screen and pushes to Web.
+  Future<void> _handleScanDetected(
+    ScanRecord record, {
+    bool feedbackAlreadyPlayed = false,
+  }) async {
     _isResultScreenOpen = true;
-    _resetAutoCaptureCountdown();
-    await HapticFeedback.heavyImpact();
-    SystemSound.play(SystemSoundType.click);
+    _clearDocumentDetectionState();
+    if (!feedbackAlreadyPlayed) {
+      await HapticFeedback.heavyImpact();
+      SystemSound.play(SystemSoundType.click);
+    }
 
     ScanRecord savedRecord = record;
     bool wasAutoSaved = false;
@@ -673,7 +734,7 @@ class _ScannerScreenState extends State<ScannerScreen>
     );
     _lastScannedAt = DateTime.now();
     _isResultScreenOpen = false;
-    _resetAutoCaptureCountdown();
+    _clearDocumentDetectionState();
 
     if (updated != null) {
       widget.onRecordSaved();
@@ -714,13 +775,13 @@ class _ScannerScreenState extends State<ScannerScreen>
       if (picked == null) return;
 
       final inputImage = InputImage.fromFilePath(picked.path);
-      final record = await _analyzeInputImage(
+      final analysis = await _analyzeInputImage(
         inputImage,
         isLiveStream: false,
         fromGallery: true,
       );
-      if (record != null) {
-        await _handleScanDetected(record);
+      if (analysis.record != null) {
+        await _handleScanDetected(analysis.record!);
       } else if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -735,19 +796,19 @@ class _ScannerScreenState extends State<ScannerScreen>
       if (mounted) {
         setState(() {
           _isPickingImage = false;
-          _scanIdleSeconds = 0;
         });
       }
+      _clearDocumentDetectionState(notify: false);
     }
   }
 
   Future<void> _openRecentScans() async {
     if (_isResultScreenOpen) return;
     _isResultScreenOpen = true;
-    _resetAutoCaptureCountdown();
+    _clearDocumentDetectionState();
     final changed = await RecentScansScreen.open(context);
     _isResultScreenOpen = false;
-    _resetAutoCaptureCountdown();
+    _clearDocumentDetectionState();
     if (changed == true) {
       widget.onRecordSaved();
     }
@@ -957,8 +1018,10 @@ class _ScannerScreenState extends State<ScannerScreen>
   Future<void> _openAccountSheet() async {
     if (_isResultScreenOpen) return;
     _isResultScreenOpen = true;
+    _clearDocumentDetectionState();
     await AccountSettingsSheet.open(context);
     _isResultScreenOpen = false;
+    _clearDocumentDetectionState();
   }
 
   /// Top header: clean centered VietSage Scan & active hotel pill (tappable to
@@ -1095,14 +1158,10 @@ class _ScannerScreenState extends State<ScannerScreen>
   }
 
   /// Bottom action dock: Gallery, High-Res Capture, Flash, and Recent QR, plus
-  /// live auto-capture status pill after 10s of scanning without a match.
+  /// live document-detection / auto-capture status pill.
   Widget _buildBottomControls({required bool isCameraReady}) {
-    final remaining = (_autoCaptureTimeoutSeconds - _scanIdleSeconds).clamp(
-      1,
-      _autoCaptureTimeoutSeconds,
-    );
-    final showCountdown =
-        isCameraReady && !_isCapturingPhoto && _scanIdleSeconds >= 10;
+    final showDocDetectedPill =
+        isCameraReady && !_isCapturingPhoto && _docDetectedSince != null;
 
     return Positioned(
       left: 16,
@@ -1111,7 +1170,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (_isCapturingPhoto || showCountdown) ...[
+          if (_isCapturingPhoto || showDocDetectedPill) ...[
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
               decoration: BoxDecoration(
@@ -1142,8 +1201,8 @@ class _ScannerScreenState extends State<ScannerScreen>
                   const SizedBox(width: 8),
                   Text(
                     _isCapturingPhoto
-                        ? 'Đang chụp ảnh nét cao để nhận diện...'
-                        : 'Chưa nhận được mã • Tự chụp ảnh sau ${remaining}s',
+                        ? 'Đang chụp & lưu ảnh giấy tờ...'
+                        : 'Phát hiện giấy tờ • Giữ yên để tự chụp...',
                     style: const TextStyle(
                       color: Colors.white,
                       fontSize: 12,

@@ -732,6 +732,177 @@ Có giá trị đến: 14/06/2032
         expect(find.text('Trùng (1)'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'automatically pushes unique batch guests (including same-day history duplicates) to PC and supports retry',
+      (tester) async {
+        final storage = <String, String>{};
+        bool pcBoxOpen = false;
+        int pushCalls = 0;
+        List<dynamic> lastPushedItems = const [];
+
+        final mockClient = MockClient((req) async {
+          if (req.url.path == '/api/auth/scanner/account/login') {
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode({
+                  'accessToken': 'tok_batch',
+                  'refreshToken': 'vsr_batch',
+                  'accessTokenExpiresAt': DateTime.now()
+                      .add(const Duration(hours: 1))
+                      .millisecondsSinceEpoch,
+                  'email': 'letan@hotel.vn',
+                  'userId': 'usr_1',
+                  'hotels': [
+                    {'id': 'h1', 'code': 'H1', 'name': 'Hotel 1'},
+                  ],
+                }),
+              ),
+              200,
+              headers: const {
+                'content-type': 'application/json; charset=utf-8',
+              },
+            );
+          }
+
+          if (req.url.path == '/api/mobile-intake/hotels/h1/push') {
+            pushCalls++;
+            final body = jsonDecode(req.body) as Map<String, dynamic>;
+            lastPushedItems = (body['items'] as List<dynamic>?) ?? const [];
+            if (!pcBoxOpen) {
+              return http.Response.bytes(
+                utf8.encode(
+                  jsonEncode({
+                    'transferId': 'tf_b1',
+                    'delivered': false,
+                    'deliveredCount': 0,
+                    'reason': 'NO_ACTIVE_CHECKIN_BOX',
+                    'guestCount': lastPushedItems.length,
+                    'guests': [],
+                  }),
+                ),
+                200,
+                headers: const {
+                  'content-type': 'application/json; charset=utf-8',
+                },
+              );
+            }
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode({
+                  'transferId': 'tf_b2',
+                  'delivered': true,
+                  'deliveredCount': 1,
+                  'targetLabel': 'Phòng 302',
+                  'guestCount': lastPushedItems.length,
+                  'guests': [],
+                }),
+              ),
+              200,
+              headers: const {
+                'content-type': 'application/json; charset=utf-8',
+              },
+            );
+          }
+
+          return http.Response('Not found', 404);
+        });
+
+        final api = VietSageApiService(
+          baseUrl: 'https://vietsage.com',
+          httpClient: mockClient,
+          readStorage: (k) async => storage[k],
+          writeStorage: (k, v) async => storage[k] = v,
+          deleteStorage: (k) async => storage.remove(k),
+        );
+        await api.login(email: 'letan@hotel.vn', password: 'pw');
+
+        final guest1 = ScanRecord(
+          documentType: DocumentType.cccd,
+          scanSource: ScanSource.gallery,
+          documentNumber: '015080000018',
+          fullName: 'Vũ Nguyên Thức',
+          scannedAt: DateTime(2026, 12, 9, 19, 58),
+        );
+        final guest2 = ScanRecord(
+          documentType: DocumentType.passport,
+          scanSource: ScanSource.gallery,
+          documentNumber: 'M83813344',
+          fullName: 'LEE DONGKYU',
+          scannedAt: DateTime(2026, 12, 9, 19, 58),
+        );
+        final guest3AlreadyInHistory = ScanRecord(
+          documentType: DocumentType.passport,
+          scanSource: ScanSource.gallery,
+          documentNumber: 'C7781258',
+          fullName: 'TA THI THU HOAI',
+          scannedAt: DateTime(2026, 12, 9, 19, 58),
+        );
+
+        var nextId = 100;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: BatchScanScreen(
+              onRecordsSaved: () {},
+              apiService: api,
+              pickImages: () async => [
+                XFile('img1.jpg'),
+                XFile('img2.jpg'),
+                XFile('img3.jpg'),
+                XFile('img4_dup_guest1.jpg'),
+              ],
+              analyzeFile: (path) async {
+                if (path == 'img1.jpg') {
+                  return ImageAnalysisResult(records: [guest1]);
+                }
+                if (path == 'img2.jpg') {
+                  return ImageAnalysisResult(records: [guest2]);
+                }
+                if (path == 'img3.jpg') {
+                  return ImageAnalysisResult(records: [guest3AlreadyInHistory]);
+                }
+                return ImageAnalysisResult(records: [guest1]);
+              },
+              insertRecordResult: (record) async {
+                if (record.documentNumber == 'C7781258') {
+                  return InsertScanResult(
+                    record: record.copyWith(id: 50),
+                    isDuplicateToday: true,
+                  );
+                }
+                return InsertScanResult(
+                  record: record.copyWith(id: nextId++),
+                  isDuplicateToday: false,
+                );
+              },
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Chọn danh sách ảnh để quét'));
+        await tester.pumpAndSettle();
+
+        // Auto-pushed immediately after scan without manual tap!
+        expect(pushCalls, 1);
+        // Includes all 3 unique guests (even C7781258 which was duplicate in history today),
+        // while deduplicating img4_dup_guest1 within the batch.
+        expect(lastPushedItems.length, 3);
+        expect(find.text('Máy tính chưa mở hộp Check-in'), findsOneWidget);
+        expect(
+          find.text('Mở phòng trên PC rồi bấm Gửi lại (3 khách).'),
+          findsOneWidget,
+        );
+
+        // Open check-in box on PC and tap "Gửi lại".
+        pcBoxOpen = true;
+        await tester.tap(find.text('Gửi lại'));
+        await tester.pumpAndSettle();
+
+        expect(pushCalls, 2);
+        expect(lastPushedItems.length, 3);
+        expect(find.text('Đã đẩy 3 khách vào Phòng 302'), findsOneWidget);
+      },
+    );
   });
 
   group('VietSageApiService & LoginScreen', () {
@@ -1123,6 +1294,22 @@ Có giá trị đến: 14/06/2032
       expect(
         DocumentAnalyzer.looksLikeDocumentOrCode(
           ocrText: 'CĂN CƯỚC CÔNG DÂN\nHọ và tên:',
+          barcodeCount: 0,
+        ),
+        isTrue,
+      );
+
+      // Blurry Passport with 7-digit passport number or DOB -> save
+      expect(
+        DocumentAnalyzer.looksLikeDocumentOrCode(
+          ocrText: 'C7781258',
+          barcodeCount: 0,
+        ),
+        isTrue,
+      );
+      expect(
+        DocumentAnalyzer.looksLikeDocumentOrCode(
+          ocrText: '05/08/1996',
           barcodeCount: 0,
         ),
         isTrue,
