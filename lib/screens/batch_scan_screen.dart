@@ -51,19 +51,23 @@ class BatchScanItem {
 class BatchScanScreen extends StatefulWidget {
   const BatchScanScreen({
     super.key,
+    this.isActive = true,
     required this.onRecordsSaved,
     this.pickImages,
     this.analyzeFile,
     this.insertRecord,
     this.insertRecordResult,
+    this.insertStatusLog,
     this.apiService,
   });
 
+  final bool isActive;
   final VoidCallback onRecordsSaved;
   final Future<List<XFile>> Function()? pickImages;
   final Future<ImageAnalysisResult> Function(String filePath)? analyzeFile;
   final Future<ScanRecord> Function(ScanRecord record)? insertRecord;
   final Future<InsertScanResult> Function(ScanRecord record)? insertRecordResult;
+  final Future<void> Function(ScanRecord record)? insertStatusLog;
   final VietSageApiService? apiService;
 
   @override
@@ -84,6 +88,8 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
   bool _isExporting = false;
   bool _isPushingBatch = false;
   bool _skipDuplicates = true;
+  bool _hasCompletedFlow = false;
+  bool _clearWhenIdle = false;
 
   MobilePushResult? _lastPushResult;
   int _lastPushedGuestCount = 0;
@@ -105,11 +111,39 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
   }
 
   @override
+  void didUpdateWidget(covariant BatchScanScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActive && !widget.isActive) {
+      if (!_isScanning &&
+          !_isPushingBatch &&
+          _hasCompletedFlow &&
+          _items.isNotEmpty) {
+        _resetBatchFields();
+      } else if (_isScanning || _isPushingBatch) {
+        _clearWhenIdle = true;
+      }
+    } else if (!oldWidget.isActive && widget.isActive) {
+      _clearWhenIdle = false;
+    }
+  }
+
+  @override
   void dispose() {
     _cancelRequested = true;
     _barcodeScanner?.close();
     _textRecognizer?.close();
     super.dispose();
+  }
+
+  void _maybeClearAfterFlowEnds() {
+    if (mounted &&
+        _clearWhenIdle &&
+        !widget.isActive &&
+        !_isScanning &&
+        !_isPushingBatch) {
+      _clearWhenIdle = false;
+      _clearBatch();
+    }
   }
 
   Future<InsertScanResult> _persistRecord(ScanRecord record) async {
@@ -123,6 +157,22 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
       return InsertScanResult(record: saved, isDuplicateToday: false);
     }
     return DatabaseService.instance.insertIfNotDuplicateToday(record);
+  }
+
+  Future<void> _persistStatusLog(ScanRecord record) async {
+    final statusLogger = widget.insertStatusLog;
+    if (statusLogger != null) {
+      await statusLogger(record);
+      return;
+    }
+    if (widget.insertRecord != null || widget.insertRecordResult != null) {
+      return;
+    }
+    try {
+      await DatabaseService.instance.insertStatusLog(record);
+    } catch (e) {
+      debugPrint('VietSageScan batch status log error: $e');
+    }
   }
 
   Future<ImageAnalysisResult> _runAnalyzeFile(String filePath) {
@@ -250,12 +300,14 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
         _lastPushedGuestCount = 0;
       }
       _isScanning = true;
+      _hasCompletedFlow = false;
       _cancelRequested = false;
       _totalImagesQueued = picked.length;
       _processedImagesCount = 0;
     });
 
     int autoSavedCount = 0;
+    int statusLoggedCount = 0;
     final newItemsThisRun = <BatchScanItem>[];
 
     for (final xfile in picked) {
@@ -271,7 +323,7 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
 
         if (result.hasRecords) {
           final newItems = <BatchScanItem>[];
-          bool imageSavedAny = false;
+          bool imageChangedHistory = false;
 
           for (final rec in result.records) {
             final key =
@@ -283,22 +335,47 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
             bool savedToHistory = false;
             if (!_skipDuplicates || !isDuplicate) {
               try {
-                final insertResult = await _persistRecord(rec);
+                final insertResult = await _persistRecord(
+                  rec.copyWith(imagePath: filePath),
+                );
                 finalRecord = insertResult.record;
                 if (insertResult.isDuplicateToday) {
                   isDuplicateInHistoryToday = true;
                   isDuplicate = true;
                   savedToHistory = false;
+                  await _persistStatusLog(
+                    rec.copyWith(
+                      id: null,
+                      scanStatus: ScanStatus.duplicate,
+                      statusMessage: 'Đã quét trùng trong ngày ($fileName)',
+                      imagePath: filePath,
+                      scannedAt: DateTime.now(),
+                    ),
+                  );
+                  statusLoggedCount++;
+                  imageChangedHistory = true;
                 } else {
                   savedToHistory = finalRecord.id != null;
                   if (savedToHistory) {
                     autoSavedCount++;
-                    imageSavedAny = true;
+                    imageChangedHistory = true;
                   }
                 }
               } catch (e) {
                 debugPrint('VietSageScan batch auto-save error: $e');
               }
+            } else {
+              await _persistStatusLog(
+                rec.copyWith(
+                  id: null,
+                  scanStatus: ScanStatus.duplicate,
+                  statusMessage: 'Trùng trong lô ảnh ($fileName)',
+                  imagePath: filePath,
+                  scannedAt: DateTime.now(),
+                ),
+              );
+              statusLoggedCount++;
+              imageChangedHistory = true;
             }
 
             newItems.add(
@@ -321,25 +398,56 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
             _processedImagesCount++;
             _recomputeDuplicates();
           });
-          if (imageSavedAny) {
+          if (imageChangedHistory) {
             widget.onRecordsSaved();
           }
         } else {
+          final errMsg = result.warningMessage ??
+              'Không tìm thấy mã QR / mã vạch / giấy tờ trong ảnh này.';
+          await _persistStatusLog(
+            ScanRecord(
+              documentType: DocumentType.cccd,
+              scanSource: ScanSource.gallery,
+              documentNumber: '',
+              fullName: fileName,
+              scanStatus: ScanStatus.failed,
+              statusMessage: errMsg,
+              imagePath: filePath,
+              scannedAt: DateTime.now(),
+            ),
+          );
+          statusLoggedCount++;
+          if (!mounted) break;
           setState(() {
             _items.add(
               BatchScanItem(
                 imagePath: filePath,
                 fileName: fileName,
                 status: BatchItemStatus.failed,
-                errorMessage: result.warningMessage ??
-                    'Không tìm thấy mã QR / mã vạch / giấy tờ trong ảnh này.',
+                errorMessage: errMsg,
               ),
             );
             _processedImagesCount++;
             _recomputeDuplicates();
           });
+          widget.onRecordsSaved();
         }
       } catch (e) {
+        if (!mounted) break;
+        final errMsg = 'Lỗi xử lý ảnh: $e';
+        await _persistStatusLog(
+          ScanRecord(
+            documentType: DocumentType.cccd,
+            scanSource: ScanSource.gallery,
+            documentNumber: '',
+            fullName: fileName,
+            scanStatus: ScanStatus.failed,
+            statusMessage: errMsg,
+            imagePath: filePath,
+            scannedAt: DateTime.now(),
+          ),
+        );
+        statusLoggedCount++;
         if (!mounted) break;
         setState(() {
           _items.add(
@@ -347,11 +455,12 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
               imagePath: filePath,
               fileName: fileName,
               status: BatchItemStatus.failed,
-              errorMessage: 'Lỗi xử lý ảnh: $e',
+              errorMessage: errMsg,
             ),
           );
           _processedImagesCount++;
         });
+        widget.onRecordsSaved();
       }
     }
 
@@ -360,7 +469,7 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
         _isScanning = false;
         _cancelRequested = false;
       });
-      if (autoSavedCount > 0) {
+      if (autoSavedCount > 0 || statusLoggedCount > 0) {
         widget.onRecordsSaved();
       }
 
@@ -385,7 +494,12 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
             backgroundColor: const Color(0xFF0F766E),
           ),
         );
-        await HapticFeedback.mediumImpact();
+        HapticFeedback.mediumImpact();
+      }
+
+      if (mounted) {
+        _hasCompletedFlow = _items.isNotEmpty;
+        _maybeClearAfterFlowEnds();
       }
     }
   }
@@ -502,6 +616,7 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
       if (mounted && _isPushingBatch) {
         setState(() => _isPushingBatch = false);
       }
+      _maybeClearAfterFlowEnds();
     }
   }
 
@@ -605,16 +720,20 @@ class _BatchScanScreenState extends State<BatchScanScreen> {
     });
   }
 
+  void _resetBatchFields() {
+    _items.clear();
+    _processedImagePaths.clear();
+    _totalImagesQueued = 0;
+    _processedImagesCount = 0;
+    _filter = _BatchResultFilter.all;
+    _lastPushResult = null;
+    _lastPushedGuestCount = 0;
+    _hasCompletedFlow = false;
+    _clearWhenIdle = false;
+  }
+
   void _clearBatch() {
-    setState(() {
-      _items.clear();
-      _processedImagePaths.clear();
-      _totalImagesQueued = 0;
-      _processedImagesCount = 0;
-      _filter = _BatchResultFilter.all;
-      _lastPushResult = null;
-      _lastPushedGuestCount = 0;
-    });
+    setState(_resetBatchFields);
   }
 
   @override

@@ -37,6 +37,23 @@ enum ScanSource {
   }
 }
 
+enum ScanStatus {
+  success('success', 'Thành công'),
+  duplicate('duplicate', 'Trùng'),
+  failed('failed', 'Thất bại');
+
+  const ScanStatus(this.code, this.label);
+  final String code;
+  final String label;
+
+  static ScanStatus fromCode(String? code) {
+    return ScanStatus.values.firstWhere(
+      (e) => e.code == code,
+      orElse: () => ScanStatus.success,
+    );
+  }
+}
+
 class ScanRecord {
   const ScanRecord({
     this.id,
@@ -54,6 +71,9 @@ class ScanRecord {
     this.expiryDate = '',
     this.note = '',
     this.rawData = '',
+    this.scanStatus = ScanStatus.success,
+    this.statusMessage = '',
+    this.imagePath = '',
     required this.scannedAt,
   });
 
@@ -72,7 +92,13 @@ class ScanRecord {
   final String expiryDate;
   final String note;
   final String rawData;
+  final ScanStatus scanStatus;
+  final String statusMessage;
+  final String imagePath;
   final DateTime scannedAt;
+
+  bool get isFailed => scanStatus == ScanStatus.failed;
+  bool get isDuplicateStatus => scanStatus == ScanStatus.duplicate;
 
   ScanRecord copyWith({
     int? id,
@@ -90,6 +116,9 @@ class ScanRecord {
     String? expiryDate,
     String? note,
     String? rawData,
+    ScanStatus? scanStatus,
+    String? statusMessage,
+    String? imagePath,
     DateTime? scannedAt,
   }) {
     return ScanRecord(
@@ -108,6 +137,9 @@ class ScanRecord {
       expiryDate: expiryDate ?? this.expiryDate,
       note: note ?? this.note,
       rawData: rawData ?? this.rawData,
+      scanStatus: scanStatus ?? this.scanStatus,
+      statusMessage: statusMessage ?? this.statusMessage,
+      imagePath: imagePath ?? this.imagePath,
       scannedAt: scannedAt ?? this.scannedAt,
     );
   }
@@ -129,6 +161,9 @@ class ScanRecord {
       'expiry_date': expiryDate,
       'note': note,
       'raw_data': rawData,
+      'scan_status': scanStatus.code,
+      'status_message': statusMessage,
+      'image_path': imagePath,
       'scanned_at': scannedAt.toIso8601String(),
     };
   }
@@ -150,6 +185,9 @@ class ScanRecord {
       expiryDate: (map['expiry_date'] as String?) ?? '',
       note: (map['note'] as String?) ?? '',
       rawData: (map['raw_data'] as String?) ?? '',
+      scanStatus: ScanStatus.fromCode(map['scan_status'] as String?),
+      statusMessage: (map['status_message'] as String?) ?? '',
+      imagePath: (map['image_path'] as String?) ?? '',
       scannedAt: DateTime.tryParse((map['scanned_at'] as String?) ?? '') ??
           DateTime.now(),
     );
@@ -157,6 +195,17 @@ class ScanRecord {
 
   String toCopyableText() {
     final buffer = StringBuffer();
+    buffer.writeln('Trạng thái: ${scanStatus.label}');
+    if (isFailed) {
+      if (fullName.isNotEmpty) buffer.writeln('Nguồn/Tệp: $fullName');
+      if (statusMessage.isNotEmpty) buffer.writeln('Chi tiết lỗi: $statusMessage');
+      if (imagePath.isNotEmpty) buffer.writeln('Ảnh: $imagePath');
+      if (note.isNotEmpty) buffer.writeln('Ghi chú: $note');
+      buffer.write(
+        'Thời gian quét: ${DateFormat('dd/MM/yyyy HH:mm').format(scannedAt)}',
+      );
+      return buffer.toString();
+    }
     buffer.writeln('Loại: ${documentType.label}');
     if (documentType == DocumentType.barcode) {
       buffer.writeln('Mã quét được: $documentNumber');
@@ -184,6 +233,7 @@ class ScanRecord {
       if (issueDate.isNotEmpty) buffer.writeln('Ngày cấp: $issueDate');
       if (expiryDate.isNotEmpty) buffer.writeln('Có giá trị đến: $expiryDate');
     }
+    if (statusMessage.isNotEmpty) buffer.writeln('Chi tiết: $statusMessage');
     if (note.isNotEmpty) buffer.writeln('Ghi chú: $note');
     buffer.write(
       'Thời gian quét: ${DateFormat('dd/MM/yyyy HH:mm').format(scannedAt)}',

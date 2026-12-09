@@ -1316,4 +1316,136 @@ Có giá trị đến: 14/06/2032
       );
     });
   });
+
+  group('ScanStatus history logging & BatchScanScreen auto-clear on tab switch', () {
+    test('DatabaseService deduplication preserves duplicate and failed status logs', () {
+      final success1 = ScanRecord(
+        id: 1,
+        documentType: DocumentType.cccd,
+        scanSource: ScanSource.cccdQr,
+        documentNumber: '001090012345',
+        fullName: 'Nguyễn Văn An',
+        scanStatus: ScanStatus.success,
+        scannedAt: DateTime(2026, 12, 9, 10, 0),
+      );
+      final duplicateLog = ScanRecord(
+        id: 2,
+        documentType: DocumentType.cccd,
+        scanSource: ScanSource.cccdQr,
+        documentNumber: '001090012345',
+        fullName: 'Nguyễn Văn An',
+        scanStatus: ScanStatus.duplicate,
+        statusMessage: 'Đã quét trùng trong ngày',
+        scannedAt: DateTime(2026, 12, 9, 10, 5),
+      );
+      final failedLog = ScanRecord(
+        id: 3,
+        documentType: DocumentType.cccd,
+        scanSource: ScanSource.gallery,
+        documentNumber: '',
+        fullName: 'blurry.jpg',
+        scanStatus: ScanStatus.failed,
+        statusMessage: 'Không tìm thấy mã QR / giấy tờ',
+        scannedAt: DateTime(2026, 12, 9, 10, 6),
+      );
+
+      expect(
+        DatabaseService.findRedundantDailyDuplicateIds([
+          success1,
+          duplicateLog,
+          failedLog,
+        ]),
+        isEmpty,
+      );
+
+      final csv = ExportService.buildCsvContent([
+        success1,
+        duplicateLog,
+        failedLog,
+      ]);
+      expect(csv, contains('Trạng thái'));
+      expect(csv, contains('Thành công'));
+      expect(csv, contains('Trùng'));
+      expect(csv, contains('Thất bại'));
+      expect(csv, contains('Không tìm thấy mã QR / giấy tờ'));
+    });
+
+    testWidgets(
+      'BatchScanScreen logs duplicate & failed items to history and clears when leaving tab after completion',
+      (tester) async {
+        final savedSuccess = <ScanRecord>[];
+        final loggedStatuses = <ScanRecord>[];
+        var nextId = 1;
+        bool isActive = true;
+        late StateSetter setHostState;
+
+        final validGuest = ScanRecord(
+          documentType: DocumentType.cccd,
+          scanSource: ScanSource.gallery,
+          documentNumber: '001090099999',
+          fullName: 'Trần Minh Quân',
+          scannedAt: DateTime(2026, 12, 9, 20, 30),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: StatefulBuilder(
+              builder: (context, setState) {
+                setHostState = setState;
+                return BatchScanScreen(
+                  isActive: isActive,
+                  onRecordsSaved: () {},
+                  pickImages: () async => [
+                    XFile('ok.jpg'),
+                    XFile('dup.jpg'),
+                    XFile('bad.jpg'),
+                  ],
+                  analyzeFile: (path) async {
+                    if (path == 'ok.jpg' || path == 'dup.jpg') {
+                      return ImageAnalysisResult(records: [validGuest]);
+                    }
+                    return const ImageAnalysisResult(records: []);
+                  },
+                  insertRecord: (record) async {
+                    final inserted = record.copyWith(id: nextId++);
+                    savedSuccess.add(inserted);
+                    return inserted;
+                  },
+                  insertStatusLog: (record) async {
+                    loggedStatuses.add(record);
+                  },
+                );
+              },
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Chọn danh sách ảnh để quét'));
+        await tester.pumpAndSettle();
+
+        expect(savedSuccess.length, 1);
+        expect(loggedStatuses.length, 2);
+        expect(
+          loggedStatuses.where((r) => r.scanStatus == ScanStatus.duplicate).length,
+          1,
+        );
+        expect(
+          loggedStatuses.where((r) => r.scanStatus == ScanStatus.failed).length,
+          1,
+        );
+        expect(find.text('Trần Minh Quân'), findsWidgets);
+
+        // Switching away to another tab after flow completes auto-clears the screen.
+        setHostState(() => isActive = false);
+        await tester.pumpAndSettle();
+
+        // Returning to BatchScanScreen shows a clean empty state ready for next batch.
+        setHostState(() => isActive = true);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Chọn danh sách ảnh để quét'), findsOneWidget);
+        expect(find.text('Trần Minh Quân'), findsNothing);
+      },
+    );
+  });
 }

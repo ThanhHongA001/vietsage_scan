@@ -19,7 +19,7 @@ class DatabaseService {
   static final DatabaseService instance = DatabaseService._();
 
   static const String _dbName = 'vietsage_scan.db';
-  static const int _dbVersion = 1;
+  static const int _dbVersion = 2;
   static const String _table = 'scan_records';
 
   Database? _db;
@@ -62,6 +62,9 @@ class DatabaseService {
             expiry_date TEXT NOT NULL DEFAULT '',
             note TEXT NOT NULL DEFAULT '',
             raw_data TEXT NOT NULL DEFAULT '',
+            scan_status TEXT NOT NULL DEFAULT 'success',
+            status_message TEXT NOT NULL DEFAULT '',
+            image_path TEXT NOT NULL DEFAULT '',
             scanned_at TEXT NOT NULL,
             sync_status TEXT NOT NULL DEFAULT 'pending',
             synced_at TEXT
@@ -73,6 +76,33 @@ class DatabaseService {
         await db.execute(
           'CREATE INDEX idx_scan_records_doc_num ON $_table(document_number)',
         );
+        await db.execute(
+          'CREATE INDEX idx_scan_records_status ON $_table(scan_status)',
+        );
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          final cols = await db.rawQuery('PRAGMA table_info($_table)');
+          final existing = cols.map((c) => (c['name'] ?? '').toString()).toSet();
+          if (!existing.contains('scan_status')) {
+            await db.execute(
+              "ALTER TABLE $_table ADD COLUMN scan_status TEXT NOT NULL DEFAULT 'success'",
+            );
+          }
+          if (!existing.contains('status_message')) {
+            await db.execute(
+              "ALTER TABLE $_table ADD COLUMN status_message TEXT NOT NULL DEFAULT ''",
+            );
+          }
+          if (!existing.contains('image_path')) {
+            await db.execute(
+              "ALTER TABLE $_table ADD COLUMN image_path TEXT NOT NULL DEFAULT ''",
+            );
+          }
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_scan_records_status ON $_table(scan_status)',
+          );
+        }
       },
       onOpen: (db) async {
         await _deduplicateExistingDailyRecords(db);
@@ -81,13 +111,12 @@ class DatabaseService {
   }
 
   /// Pure helper selecting which record IDs are redundant same-day duplicates.
-  /// Within each `(calendarDay, normalizedIdentityKey)` group, keeps the best
-  /// single record (preferring non-empty note, then non-empty fullName, then
-  /// earliest `scannedAt`) and returns the IDs of redundant duplicates.
+  /// Only deduplicates `ScanStatus.success` records so logged `duplicate` and
+  /// `failed` history events are always preserved.
   static List<int> findRedundantDailyDuplicateIds(List<ScanRecord> records) {
     final groups = <String, List<ScanRecord>>{};
     for (final r in records) {
-      if (r.id == null) continue;
+      if (r.id == null || r.scanStatus != ScanStatus.success) continue;
       final d = r.scannedAt;
       final dayKey =
           '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
@@ -160,7 +189,7 @@ class DatabaseService {
       rows = await db.query(
         _table,
         where:
-            'UPPER(TRIM(document_number)) = ? AND scanned_at >= ? AND scanned_at < ?',
+            "scan_status = 'success' AND UPPER(TRIM(document_number)) = ? AND scanned_at >= ? AND scanned_at < ?",
         whereArgs: [
           trimmedDoc.toUpperCase(),
           startOfDay.toIso8601String(),
@@ -173,7 +202,7 @@ class DatabaseService {
       rows = await db.query(
         _table,
         where:
-            'document_type = ? AND TRIM(raw_data) = ? AND scanned_at >= ? AND scanned_at < ?',
+            "scan_status = 'success' AND document_type = ? AND TRIM(raw_data) = ? AND scanned_at >= ? AND scanned_at < ?",
         whereArgs: [
           record.documentType.code,
           record.rawData.trim(),
@@ -189,20 +218,53 @@ class DatabaseService {
     return ScanRecord.fromDbMap(rows.first);
   }
 
-  /// Inserts [record] only if the same document has NOT already been scanned on
-  /// that calendar day. Calls are serialized to prevent race-condition duplicates.
-  /// If a duplicate exists today, no new row is created and the existing record
-  /// is returned with `isDuplicateToday: true`.
-  Future<InsertScanResult> insertIfNotDuplicateToday(ScanRecord record) {
+  /// Inserts a non-deduplicated history event (used to log `ScanStatus.failed`
+  /// and `ScanStatus.duplicate` attempts so users can audit every scan outcome).
+  Future<ScanRecord> insertStatusLog(ScanRecord record) {
+    final next = _writeLock.then((_) async {
+      final db = await database;
+      final id = await db.insert(_table, record.toDbMap());
+      return record.copyWith(id: id);
+    });
+    _writeLock = next.then((_) {}, onError: (_) {});
+    return next;
+  }
+
+  /// Inserts [record] only if the same document has NOT already been scanned
+  /// successfully on that calendar day. Calls are serialized to prevent
+  /// race-condition duplicates.
+  ///
+  /// If a duplicate exists today, returns the existing successful record with
+  /// `isDuplicateToday: true`. When [logDuplicateAttempt] is `true`, also logs
+  /// an explicit `ScanStatus.duplicate` history entry with the timestamp.
+  Future<InsertScanResult> insertIfNotDuplicateToday(
+    ScanRecord record, {
+    bool logDuplicateAttempt = false,
+    String duplicateReason = 'Đã quét trùng trong ngày',
+    String duplicateImagePath = '',
+  }) {
     final next = _writeLock.then((_) async {
       final existing = await findDuplicateOnDay(record);
       if (existing != null) {
+        if (logDuplicateAttempt) {
+          final db = await database;
+          final dupLog = record.copyWith(
+            id: null,
+            scanStatus: ScanStatus.duplicate,
+            statusMessage: duplicateReason,
+            imagePath: duplicateImagePath.isNotEmpty
+                ? duplicateImagePath
+                : record.imagePath,
+          );
+          await db.insert(_table, dupLog.toDbMap());
+        }
         return InsertScanResult(record: existing, isDuplicateToday: true);
       }
       final db = await database;
-      final id = await db.insert(_table, record.toDbMap());
+      final toInsert = record.copyWith(scanStatus: ScanStatus.success);
+      final id = await db.insert(_table, toInsert.toDbMap());
       return InsertScanResult(
-        record: record.copyWith(id: id),
+        record: toInsert.copyWith(id: id),
         isDuplicateToday: false,
       );
     });
@@ -239,6 +301,7 @@ class DatabaseService {
   Future<List<ScanRecord>> getAll({
     String query = '',
     DocumentType? documentType,
+    ScanStatus? scanStatus,
     DateTime? fromDate,
     DateTime? toDateExclusive,
   }) async {
@@ -249,6 +312,11 @@ class DatabaseService {
     if (documentType != null) {
       whereClauses.add('document_type = ?');
       whereArgs.add(documentType.code);
+    }
+
+    if (scanStatus != null) {
+      whereClauses.add('scan_status = ?');
+      whereArgs.add(scanStatus.code);
     }
 
     if (fromDate != null) {
@@ -264,10 +332,10 @@ class DatabaseService {
     final trimmed = query.trim();
     if (trimmed.isNotEmpty) {
       whereClauses.add(
-        '(full_name LIKE ? OR document_number LIKE ? OR old_id_number LIKE ? OR address LIKE ? OR note LIKE ?)',
+        '(full_name LIKE ? OR document_number LIKE ? OR old_id_number LIKE ? OR address LIKE ? OR note LIKE ? OR status_message LIKE ?)',
       );
       final pattern = '%$trimmed%';
-      whereArgs.addAll([pattern, pattern, pattern, pattern, pattern]);
+      whereArgs.addAll([pattern, pattern, pattern, pattern, pattern, pattern]);
     }
 
     final rows = await db.query(

@@ -189,11 +189,17 @@ class DocumentAnalyzer {
     final bytes = barcode.rawBytes;
     if (bytes != null && bytes.isNotEmpty) {
       try {
-        final decoded = utf8.decode(bytes, allowMalformed: false);
+        final decoded = _cleanBarcodeText(
+          utf8.decode(bytes, allowMalformed: false),
+        );
         if (decoded.trim().isNotEmpty) return decoded;
       } catch (_) {}
     }
-    return barcode.rawValue ?? barcode.displayValue ?? '';
+    return _cleanBarcodeText(barcode.rawValue ?? barcode.displayValue ?? '');
+  }
+
+  static String _cleanBarcodeText(String input) {
+    return input.replaceAll(RegExp(r'[\uFEFF\u200B-\u200D\x00]'), '');
   }
 
   static String extractStitchedOcrText(RecognizedText recognized) {

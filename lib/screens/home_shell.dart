@@ -41,6 +41,7 @@ class _HomeShellState extends State<HomeShell> {
             },
           ),
           BatchScanScreen(
+            isActive: _selectedIndex == 2,
             onRecordsSaved: _notifyHistoryChanged,
           ),
         ],

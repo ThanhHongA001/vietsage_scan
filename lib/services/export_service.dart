@@ -16,6 +16,7 @@ class ExportService {
 
   static const List<String> headers = [
     'STT',
+    'Trạng thái',
     'Loại giấy tờ',
     'Nguồn quét',
     'Số CCCD / Hộ chiếu',
@@ -26,7 +27,7 @@ class ExportService {
     'Quốc tịch',
     'Ngày cấp',
     'Có giá trị đến',
-    'Ghi chú',
+    'Ghi chú / Chi tiết',
     'Thời gian quét',
   ];
 
@@ -34,9 +35,14 @@ class ExportService {
   static final DateFormat _fileStampFmt = DateFormat('yyyyMMdd_HHmmss');
 
   static List<String> _rowValues(int index, ScanRecord r) {
+    final noteOrDetail = [
+      if (r.note.trim().isNotEmpty) r.note.trim(),
+      if (r.statusMessage.trim().isNotEmpty) r.statusMessage.trim(),
+    ].join(' | ');
     return [
       '${index + 1}',
-      r.documentType.label,
+      r.scanStatus.label,
+      r.isFailed ? 'Quét lỗi' : r.documentType.label,
       r.scanSource.label,
       r.documentNumber,
       r.oldIdNumber,
@@ -46,7 +52,7 @@ class ExportService {
       r.nationality,
       r.issueDate,
       r.expiryDate,
-      r.note,
+      noteOrDetail,
       _dateTimeFmt.format(r.scannedAt),
     ];
   }
@@ -109,7 +115,7 @@ class ExportService {
 
     // Set readable column widths
     const colWidths = <double>[
-      6, 18, 22, 20, 18, 26, 14, 11, 16, 14, 14, 24, 20,
+      6, 14, 18, 22, 20, 18, 26, 14, 11, 16, 14, 14, 28, 20,
     ];
     for (int col = 0; col < colWidths.length; col++) {
       sheet.setColumnWidth(col, colWidths[col]);

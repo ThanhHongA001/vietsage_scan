@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -16,6 +18,16 @@ enum _HistoryFilter {
   barcode('Mã vạch / QR');
 
   const _HistoryFilter(this.label);
+  final String label;
+}
+
+enum _HistoryStatusFilter {
+  all('Tất cả'),
+  success('Thành công'),
+  duplicate('Trùng'),
+  failed('Thất bại');
+
+  const _HistoryStatusFilter(this.label);
   final String label;
 }
 
@@ -120,12 +132,51 @@ class _HistoryScreenState extends State<HistoryScreen> {
   final DateFormat _timeFmt = DateFormat('HH:mm');
   final DateFormat _dateFmt = DateFormat('dd/MM/yyyy');
 
-  List<ScanRecord> _records = [];
+  List<ScanRecord> _baseRecords = [];
   _HistoryFilter _filter = _HistoryFilter.all;
+  _HistoryStatusFilter _statusFilter = _HistoryStatusFilter.all;
   HistoryDateFilter _dateFilter = const HistoryDateFilter.all();
   bool _isLoading = true;
   bool _isExporting = false;
   int _loadGeneration = 0;
+
+  List<ScanRecord> get _records {
+    switch (_statusFilter) {
+      case _HistoryStatusFilter.all:
+        return _baseRecords;
+      case _HistoryStatusFilter.success:
+        return _baseRecords
+            .where((r) => r.scanStatus == ScanStatus.success)
+            .toList();
+      case _HistoryStatusFilter.duplicate:
+        return _baseRecords
+            .where((r) => r.scanStatus == ScanStatus.duplicate)
+            .toList();
+      case _HistoryStatusFilter.failed:
+        return _baseRecords
+            .where((r) => r.scanStatus == ScanStatus.failed)
+            .toList();
+    }
+  }
+
+  int _countForStatus(_HistoryStatusFilter filter) {
+    switch (filter) {
+      case _HistoryStatusFilter.all:
+        return _baseRecords.length;
+      case _HistoryStatusFilter.success:
+        return _baseRecords
+            .where((r) => r.scanStatus == ScanStatus.success)
+            .length;
+      case _HistoryStatusFilter.duplicate:
+        return _baseRecords
+            .where((r) => r.scanStatus == ScanStatus.duplicate)
+            .length;
+      case _HistoryStatusFilter.failed:
+        return _baseRecords
+            .where((r) => r.scanStatus == ScanStatus.failed)
+            .length;
+    }
+  }
 
   @override
   void initState() {
@@ -191,7 +242,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
 
     if (mounted && generation == _loadGeneration) {
       setState(() {
-        _records = list;
+        _baseRecords = list;
         _isLoading = false;
       });
       widget.onCountChanged(allList.length);
@@ -231,14 +282,125 @@ class _HistoryScreenState extends State<HistoryScreen> {
   }
 
   Future<void> _openDetail(ScanRecord record) async {
+    if (record.isFailed) {
+      await _showFailedRecordDialog(record);
+      return;
+    }
     final updated = await ScanResultScreen.open(
       context,
       record: record,
       isEditingExisting: true,
+      isDuplicateToday: record.isDuplicateStatus,
     );
     if (updated != null) {
       await _loadRecords();
     }
+  }
+
+  Future<void> _showFailedRecordDialog(ScanRecord record) async {
+    final localFile = record.imagePath.isNotEmpty && File(record.imagePath).existsSync()
+        ? File(record.imagePath)
+        : null;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: [
+            Icon(Icons.error_outline_rounded, color: Colors.red.shade700),
+            const SizedBox(width: 8),
+            const Expanded(
+              child: Text(
+                'Chi tiết quét thất bại',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (localFile != null) ...[
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Image.file(
+                    localFile,
+                    height: 180,
+                    width: double.infinity,
+                    fit: BoxFit.cover,
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+              Text(
+                record.fullName.isNotEmpty
+                    ? record.fullName
+                    : 'Không đọc được giấy tờ',
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 15,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Nguồn: ${record.scanSource.label}',
+                style: TextStyle(fontSize: 13, color: Colors.blueGrey.shade700),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Thời gian: ${_timeFmt.format(record.scannedAt)} • ${_dateFmt.format(record.scannedAt)}',
+                style: TextStyle(fontSize: 13, color: Colors.blueGrey.shade700),
+              ),
+              if (record.statusMessage.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.red.shade50,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: Colors.red.shade200),
+                  ),
+                  child: Text(
+                    record.statusMessage,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: Colors.red.shade900,
+                    ),
+                  ),
+                ),
+              ],
+              if (record.imagePath.isNotEmpty && localFile == null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Ảnh đã lưu: ${record.imagePath}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Colors.blueGrey.shade600,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _deleteRecord(record);
+            },
+            style: TextButton.styleFrom(foregroundColor: Colors.red.shade700),
+            child: const Text('Xóa bản ghi'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Đóng'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _deleteRecord(ScanRecord record) async {
@@ -390,6 +552,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
                 ),
                 const SizedBox(height: 10),
                 _buildUnifiedFilterRow(),
+                const SizedBox(height: 8),
+                _buildStatusFilterBar(),
                 if (_records.isNotEmpty) ...[
                   const SizedBox(height: 10),
                   Row(
@@ -680,19 +844,118 @@ class _HistoryScreenState extends State<HistoryScreen> {
     );
   }
 
+  Widget _buildStatusFilterBar() {
+    return SizedBox(
+      height: 36,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: _HistoryStatusFilter.values.length,
+        separatorBuilder: (_, _) => const SizedBox(width: 8),
+        itemBuilder: (context, index) {
+          final item = _HistoryStatusFilter.values[index];
+          final selected = _statusFilter == item;
+          final count = _countForStatus(item);
+          final Color chipColor = switch (item) {
+            _HistoryStatusFilter.all => const Color(0xFF0F766E),
+            _HistoryStatusFilter.success => const Color(0xFF15803D),
+            _HistoryStatusFilter.duplicate => const Color(0xFFD97706),
+            _HistoryStatusFilter.failed => const Color(0xFFDC2626),
+          };
+
+          return ChoiceChip(
+            label: Text('${item.label} ($count)'),
+            selected: selected,
+            showCheckmark: false,
+            visualDensity: VisualDensity.compact,
+            labelStyle: TextStyle(
+              fontSize: 12.5,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+              color: selected ? chipColor : const Color(0xFF475569),
+            ),
+            selectedColor: chipColor.withValues(alpha: 0.14),
+            backgroundColor: const Color(0xFFF1F5F9),
+            side: BorderSide(
+              color: selected
+                  ? chipColor.withValues(alpha: 0.45)
+                  : Colors.transparent,
+            ),
+            onSelected: (_) {
+              if (_statusFilter == item) return;
+              setState(() => _statusFilter = item);
+            },
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildStatusBadge(ScanStatus status) {
+    final (Color fg, Color bg, IconData icon) = switch (status) {
+      ScanStatus.success => (
+          const Color(0xFF15803D),
+          const Color(0xFFDCFCE7),
+          Icons.check_circle_rounded,
+        ),
+      ScanStatus.duplicate => (
+          const Color(0xFFB45309),
+          const Color(0xFFFEF3C7),
+          Icons.content_copy_rounded,
+        ),
+      ScanStatus.failed => (
+          const Color(0xFFB91C1C),
+          const Color(0xFFFEE2E2),
+          Icons.error_rounded,
+        ),
+    };
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 12.5, color: fg),
+          const SizedBox(width: 4),
+          Text(
+            status.label,
+            style: TextStyle(
+              color: fg,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildRecordCard(ScanRecord r) {
+    final isFailed = r.isFailed;
+    final isDuplicate = r.isDuplicateStatus;
     final isPassport = r.documentType == DocumentType.passport;
     final isBarcode = r.documentType == DocumentType.barcode;
-    final accent = isPassport
-        ? const Color(0xFF0369A1)
-        : (isBarcode ? const Color(0xFF7C3AED) : const Color(0xFF0F766E));
+    final accent = isFailed
+        ? const Color(0xFFDC2626)
+        : (isDuplicate
+            ? const Color(0xFFD97706)
+            : (isPassport
+                ? const Color(0xFF0369A1)
+                : (isBarcode
+                    ? const Color(0xFF7C3AED)
+                    : const Color(0xFF0F766E))));
+    final borderColor = isFailed
+        ? Colors.red.shade200
+        : (isDuplicate ? Colors.amber.shade300 : Colors.grey.shade200);
 
     return Card(
       elevation: 0,
       color: Colors.white,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
-        side: BorderSide(color: Colors.grey.shade200),
+        side: BorderSide(color: borderColor),
       ),
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
@@ -703,26 +966,40 @@ class _HistoryScreenState extends State<HistoryScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: accent.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      r.documentType.label,
-                      style: TextStyle(
-                        color: accent,
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                      ),
+                  Expanded(
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        _buildStatusBadge(r.scanStatus),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: accent.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            isFailed
+                                ? r.scanSource.label
+                                : r.documentType.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: accent,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  const Spacer(),
+                  const SizedBox(width: 8),
                   Text(
                     '${_timeFmt.format(r.scannedAt)} • ${_dateFmt.format(r.scannedAt)}',
                     style: TextStyle(
@@ -734,37 +1011,44 @@ class _HistoryScreenState extends State<HistoryScreen> {
               ),
               const SizedBox(height: 10),
               Text(
-                r.fullName.isNotEmpty ? r.fullName : r.documentNumber,
+                r.fullName.isNotEmpty
+                    ? r.fullName
+                    : (r.documentNumber.isNotEmpty
+                        ? r.documentNumber
+                        : 'Không đọc được giấy tờ'),
                 style: const TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.bold,
                   color: Color(0xFF0F172A),
                 ),
               ),
-              const SizedBox(height: 4),
-              Row(
-                children: [
-                  Icon(
-                    Icons.numbers_rounded,
-                    size: 15,
-                    color: Colors.blueGrey.shade500,
-                  ),
-                  const SizedBox(width: 4),
-                  Expanded(
-                    child: Text(
-                      r.documentNumber,
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                        color: accent,
+              if (!isFailed && r.documentNumber.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    Icon(
+                      Icons.numbers_rounded,
+                      size: 15,
+                      color: Colors.blueGrey.shade500,
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        r.documentNumber,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: accent,
+                        ),
                       ),
                     ),
-                  ),
-                ],
-              ),
-              if (r.dateOfBirth.isNotEmpty ||
-                  r.gender.isNotEmpty ||
-                  (!isBarcode && r.nationality.isNotEmpty)) ...[
+                  ],
+                ),
+              ],
+              if (!isFailed &&
+                  (r.dateOfBirth.isNotEmpty ||
+                      r.gender.isNotEmpty ||
+                      (!isBarcode && r.nationality.isNotEmpty))) ...[
                 const SizedBox(height: 4),
                 Text(
                   [
@@ -775,6 +1059,30 @@ class _HistoryScreenState extends State<HistoryScreen> {
                   style: TextStyle(
                     fontSize: 12.5,
                     color: Colors.grey.shade700,
+                  ),
+                ),
+              ],
+              if (r.statusMessage.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Container(
+                  width: double.infinity,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: isFailed
+                        ? Colors.red.shade50
+                        : Colors.amber.shade50,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    r.statusMessage,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: isFailed
+                          ? Colors.red.shade800
+                          : Colors.amber.shade900,
+                    ),
                   ),
                 ),
               ],

@@ -55,10 +55,31 @@ class _RecentScansScreenState extends State<RecentScansScreen> {
   }
 
   Future<void> _openDetail(ScanRecord record) async {
+    if (record.isFailed) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Quét thất bại'),
+          content: Text(
+            record.statusMessage.isNotEmpty
+                ? record.statusMessage
+                : 'Không đọc được thông tin giấy tờ.',
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Đóng'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
     final updated = await ScanResultScreen.open(
       context,
       record: record,
       isEditingExisting: true,
+      isDuplicateToday: record.isDuplicateStatus,
     );
     if (updated != null) {
       _hasChanges = true;
@@ -175,21 +196,40 @@ class _RecentScansScreenState extends State<RecentScansScreen> {
   }
 
   Widget _buildCard(ScanRecord r) {
+    final isFailed = r.isFailed;
+    final isDuplicate = r.isDuplicateStatus;
     final isPassport = r.documentType == DocumentType.passport;
     final isBarcode = r.documentType == DocumentType.barcode;
-    final accent = isPassport
-        ? const Color(0xFF0369A1)
-        : (isBarcode ? const Color(0xFF7C3AED) : const Color(0xFF0F766E));
-    final icon = isPassport
-        ? Icons.menu_book_rounded
-        : (isBarcode ? Icons.qr_code_2_rounded : Icons.badge_rounded);
+    final accent = isFailed
+        ? const Color(0xFFDC2626)
+        : (isDuplicate
+            ? const Color(0xFFD97706)
+            : (isPassport
+                ? const Color(0xFF0369A1)
+                : (isBarcode
+                    ? const Color(0xFF7C3AED)
+                    : const Color(0xFF0F766E))));
+    final icon = isFailed
+        ? Icons.error_outline_rounded
+        : (isPassport
+            ? Icons.menu_book_rounded
+            : (isBarcode ? Icons.qr_code_2_rounded : Icons.badge_rounded));
+    final (Color statusFg, Color statusBg) = switch (r.scanStatus) {
+      ScanStatus.success => (const Color(0xFF15803D), const Color(0xFFDCFCE7)),
+      ScanStatus.duplicate => (const Color(0xFFB45309), const Color(0xFFFEF3C7)),
+      ScanStatus.failed => (const Color(0xFFB91C1C), const Color(0xFFFEE2E2)),
+    };
 
     return Card(
       elevation: 0,
       color: Colors.white,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
-        side: BorderSide(color: Colors.grey.shade200),
+        side: BorderSide(
+          color: isFailed
+              ? Colors.red.shade200
+              : (isDuplicate ? Colors.amber.shade300 : Colors.grey.shade200),
+        ),
       ),
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
@@ -220,31 +260,60 @@ class _RecentScansScreenState extends State<RecentScansScreen> {
                             vertical: 2,
                           ),
                           decoration: BoxDecoration(
-                            color: accent.withValues(alpha: 0.12),
+                            color: statusBg,
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: Text(
-                            r.documentType.label,
+                            r.scanStatus.label,
                             style: TextStyle(
-                              color: accent,
+                              color: statusFg,
                               fontSize: 11,
                               fontWeight: FontWeight.w700,
                             ),
                           ),
                         ),
-                        const Spacer(),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: accent.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              isFailed
+                                  ? r.scanSource.label
+                                  : r.documentType.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: accent,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
                         Text(
                           _timeFmt.format(r.scannedAt),
                           style: TextStyle(
                             color: Colors.grey.shade500,
-                            fontSize: 11.5,
+                            fontSize: 11,
                           ),
                         ),
                       ],
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      r.fullName.isNotEmpty ? r.fullName : r.documentNumber,
+                      r.fullName.isNotEmpty
+                          ? r.fullName
+                          : (r.documentNumber.isNotEmpty
+                              ? r.documentNumber
+                              : 'Không đọc được giấy tờ'),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -253,17 +322,33 @@ class _RecentScansScreenState extends State<RecentScansScreen> {
                         color: Color(0xFF0F172A),
                       ),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      r.documentNumber,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: accent,
-                        fontWeight: FontWeight.w600,
-                        fontSize: 13.5,
+                    if (!isFailed && r.documentNumber.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        r.documentNumber,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: accent,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 13.5,
+                        ),
                       ),
-                    ),
+                    ],
+                    if (r.statusMessage.isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        r.statusMessage,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: isFailed
+                              ? Colors.red.shade700
+                              : Colors.amber.shade900,
+                        ),
+                      ),
+                    ],
                     if (r.dateOfBirth.isNotEmpty ||
                         r.gender.isNotEmpty ||
                         (!isBarcode && r.nationality.isNotEmpty)) ...[

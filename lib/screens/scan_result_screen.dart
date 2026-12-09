@@ -6,6 +6,8 @@ import 'package:intl/intl.dart';
 
 import '../models/auth_session.dart';
 import '../models/scan_record.dart';
+import '../parsers/cccd_qr_parser.dart';
+import '../parsers/qr_detail_parser.dart';
 import '../services/database_service.dart';
 import '../services/vietsage_api_service.dart';
 
@@ -59,6 +61,8 @@ class ScanResultScreen extends StatefulWidget {
 }
 
 class _ScanResultScreenState extends State<ScanResultScreen> {
+  late final ScanRecord _effectiveRecord;
+  late final QrParsedDetail? _qrDetail;
   late final TextEditingController _noteCtrl;
   late String _lastSavedNote;
   Timer? _noteSaveDebounce;
@@ -73,12 +77,16 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
 
   bool get _canPushToPc =>
       _api.isLoggedIn &&
-      widget.initialRecord.documentType != DocumentType.barcode;
+      _effectiveRecord.documentType != DocumentType.barcode;
 
   @override
   void initState() {
     super.initState();
     final r = widget.initialRecord;
+    final resolved = _resolveRecord(r);
+    _effectiveRecord = resolved.record;
+    _qrDetail = resolved.qrDetail;
+
     _noteCtrl = TextEditingController(text: r.note);
     _lastSavedNote = r.note.trim();
 
@@ -87,11 +95,39 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
     }
   }
 
+  static ({ScanRecord record, QrParsedDetail? qrDetail}) _resolveRecord(
+    ScanRecord r,
+  ) {
+    if (r.documentType != DocumentType.barcode) {
+      return (record: r, qrDetail: null);
+    }
+
+    final raw = r.rawData.trim().isNotEmpty ? r.rawData : r.documentNumber;
+    final cccdAttempt = CccdQrParser.parse(raw, scannedAt: r.scannedAt);
+    if (cccdAttempt.status == CccdQrStatus.success &&
+        cccdAttempt.record != null) {
+      final recovered = cccdAttempt.record!.copyWith(
+        id: r.id,
+        note: r.note,
+        scanStatus: r.scanStatus,
+        statusMessage: r.statusMessage,
+        imagePath: r.imagePath,
+        scannedAt: r.scannedAt,
+      );
+      return (record: recovered, qrDetail: null);
+    }
+
+    return (
+      record: r,
+      qrDetail: QrDetailParser.parse(raw, formatLabel: r.fullName),
+    );
+  }
+
   Future<void> _pushToPc() async {
     if (_isPushingToPc || !_canPushToPc) return;
     setState(() => _isPushingToPc = true);
 
-    final result = await _api.pushScanRecord(widget.initialRecord);
+    final result = await _api.pushScanRecord(_effectiveRecord);
     if (!mounted) return;
 
     setState(() {
@@ -182,7 +218,27 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
   }
 
   void _copyAll() {
-    final text = _buildUpdatedRecord().toCopyableText();
+    final String text;
+    final qrDetail = _qrDetail;
+    if (_effectiveRecord.documentType == DocumentType.barcode &&
+        qrDetail != null &&
+        qrDetail.isStructured) {
+      final buffer = StringBuffer();
+      buffer.writeln('Loại: ${qrDetail.categoryLabel}');
+      for (final field in qrDetail.fields) {
+        buffer.writeln('${field.label}: ${field.value}');
+      }
+      final note = _noteCtrl.text.trim();
+      if (note.isNotEmpty) buffer.writeln('Ghi chú: $note');
+      buffer.write(
+        'Thời gian quét: ${DateFormat('dd/MM/yyyy HH:mm').format(_effectiveRecord.scannedAt)}',
+      );
+      text = buffer.toString();
+    } else {
+      text = _effectiveRecord
+          .copyWith(note: _noteCtrl.text.trim())
+          .toCopyableText();
+    }
     Clipboard.setData(ClipboardData(text: text));
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
@@ -203,25 +259,69 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
     );
   }
 
+  static IconData _iconForQrField(QrFieldKind kind) {
+    switch (kind) {
+      case QrFieldKind.code:
+        return Icons.numbers_rounded;
+      case QrFieldKind.category:
+        return Icons.category_outlined;
+      case QrFieldKind.bank:
+        return Icons.account_balance_rounded;
+      case QrFieldKind.account:
+        return Icons.credit_card_rounded;
+      case QrFieldKind.money:
+        return Icons.payments_outlined;
+      case QrFieldKind.note:
+        return Icons.description_outlined;
+      case QrFieldKind.person:
+        return Icons.person_rounded;
+      case QrFieldKind.phone:
+        return Icons.phone_outlined;
+      case QrFieldKind.email:
+        return Icons.email_outlined;
+      case QrFieldKind.organization:
+        return Icons.business_rounded;
+      case QrFieldKind.address:
+        return Icons.location_on_outlined;
+      case QrFieldKind.link:
+        return Icons.link_rounded;
+      case QrFieldKind.domain:
+        return Icons.language_rounded;
+      case QrFieldKind.wifi:
+        return Icons.wifi_rounded;
+      case QrFieldKind.password:
+        return Icons.key_rounded;
+      case QrFieldKind.security:
+        return Icons.shield_outlined;
+      case QrFieldKind.date:
+        return Icons.event_outlined;
+      case QrFieldKind.location:
+        return Icons.my_location_rounded;
+      case QrFieldKind.info:
+        return Icons.info_outline_rounded;
+    }
+  }
+
   List<_InfoItem> _buildInfoItems(ScanRecord r) {
     final isPassport = r.documentType == DocumentType.passport;
     final isBarcode = r.documentType == DocumentType.barcode;
 
     if (isBarcode) {
-      return [
-        _InfoItem(
-          label: 'Giá trị mã vạch / QR',
-          value: r.documentNumber,
-          icon: Icons.numbers_rounded,
-          bold: true,
-        ),
-        if (r.fullName.isNotEmpty)
-          _InfoItem(
-            label: 'Loại / Định dạng mã',
-            value: r.fullName,
-            icon: Icons.category_outlined,
-          ),
-      ];
+      final parsed = _qrDetail ??
+          QrDetailParser.parse(
+            r.rawData.trim().isNotEmpty ? r.rawData : r.documentNumber,
+            formatLabel: r.fullName,
+          );
+      return parsed.fields
+          .map(
+            (f) => _InfoItem(
+              label: f.label,
+              value: f.value,
+              icon: _iconForQrField(f.kind),
+              bold: f.bold,
+            ),
+          )
+          .toList();
     }
 
     return [
@@ -275,7 +375,7 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final r = widget.initialRecord;
+    final r = _effectiveRecord;
     final isPassport = r.documentType == DocumentType.passport;
     final isBarcode = r.documentType == DocumentType.barcode;
 
@@ -290,6 +390,10 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
 
     final timeStr = DateFormat('dd/MM/yyyy HH:mm:ss').format(r.scannedAt);
     final infoItems = _buildInfoItems(r);
+    final qrDetail = _qrDetail;
+    final subtitleLabel = isBarcode && qrDetail != null && qrDetail.isStructured
+        ? qrDetail.categoryLabel
+        : r.documentType.label;
 
     return PopScope(
       canPop: false,
@@ -390,7 +494,7 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '${r.documentType.label} • $timeStr',
+                                '$subtitleLabel • $timeStr',
                                 style: const TextStyle(
                                   fontSize: 11.5,
                                   color: Color(0xFF64748B),

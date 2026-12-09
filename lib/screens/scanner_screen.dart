@@ -8,6 +8,7 @@ import 'package:google_mlkit_barcode_scanning/google_mlkit_barcode_scanning.dart
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
+import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
 
 import '../models/auth_session.dart';
@@ -638,8 +639,32 @@ class _ScannerScreenState extends State<ScannerScreen>
     if (!mounted || !widget.isActive) return;
 
     if (detectedRecord != null) {
-      await _handleScanDetected(detectedRecord);
+      await _handleScanDetected(
+        savedGalleryPath != null
+            ? detectedRecord.copyWith(imagePath: savedGalleryPath)
+            : detectedRecord,
+      );
     } else if (seesDocument) {
+      final failMsg = savedGalleryPath != null
+          ? 'Không đọc được mã • Đã lưu ảnh ($savedGalleryPath)'
+          : 'Phát hiện giấy tờ nhưng chưa đọc được mã.';
+      try {
+        await DatabaseService.instance.insertStatusLog(
+          ScanRecord(
+            documentType: DocumentType.cccd,
+            scanSource: ScanSource.vneidOcr,
+            documentNumber: '',
+            fullName: 'Không đọc được giấy tờ',
+            scanStatus: ScanStatus.failed,
+            statusMessage: failMsg,
+            imagePath: savedGalleryPath ?? '',
+            scannedAt: DateTime.now(),
+          ),
+        );
+        widget.onRecordSaved();
+      } catch (e) {
+        debugPrint('VietSageScan failed status log error: $e');
+      }
       _showLiveNotice(
         savedGalleryPath != null
             ? 'Không đọc được mã • Đã tự chụp & lưu ảnh vào Thư viện (DCIM/VietSageScan)'
@@ -697,11 +722,16 @@ class _ScannerScreenState extends State<ScannerScreen>
     bool isDuplicateToday = false;
     try {
       final insertResult =
-          await DatabaseService.instance.insertIfNotDuplicateToday(record);
+          await DatabaseService.instance.insertIfNotDuplicateToday(
+        record,
+        logDuplicateAttempt: true,
+        duplicateReason: 'Đã quét trùng trong ngày',
+        duplicateImagePath: record.imagePath,
+      );
       savedRecord = insertResult.record;
       isDuplicateToday = insertResult.isDuplicateToday;
       wasAutoSaved = !isDuplicateToday && savedRecord.id != null;
-      if (wasAutoSaved) {
+      if (wasAutoSaved || isDuplicateToday) {
         widget.onRecordSaved();
       }
     } catch (e) {
@@ -781,16 +811,38 @@ class _ScannerScreenState extends State<ScannerScreen>
         fromGallery: true,
       );
       if (analysis.record != null) {
-        await _handleScanDetected(analysis.record!);
-      } else if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Không đọc được QR, Mã vạch, CCCD/VNeID hay Hộ chiếu trong ảnh này. Hãy chọn ảnh rõ nét hơn.',
-            ),
-            backgroundColor: Colors.deepOrange,
-          ),
+        await _handleScanDetected(
+          analysis.record!.copyWith(imagePath: picked.path),
         );
+      } else {
+        try {
+          await DatabaseService.instance.insertStatusLog(
+            ScanRecord(
+              documentType: DocumentType.cccd,
+              scanSource: ScanSource.gallery,
+              documentNumber: '',
+              fullName: p.basename(picked.path),
+              scanStatus: ScanStatus.failed,
+              statusMessage:
+                  'Không đọc được QR, Mã vạch, CCCD/VNeID hay Hộ chiếu trong ảnh.',
+              imagePath: picked.path,
+              scannedAt: DateTime.now(),
+            ),
+          );
+          widget.onRecordSaved();
+        } catch (e) {
+          debugPrint('VietSageScan gallery failed status log error: $e');
+        }
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Không đọc được QR, Mã vạch, CCCD/VNeID hay Hộ chiếu trong ảnh này. Đã ghi nhận lỗi vào Lịch sử.',
+              ),
+              backgroundColor: Colors.deepOrange,
+            ),
+          );
+        }
       }
     } finally {
       if (mounted) {
