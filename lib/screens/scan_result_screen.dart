@@ -65,7 +65,6 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
 
   bool _isClosing = false;
   bool _noteAutoSavedBadge = false;
-  bool _showRawData = false;
   bool _isPushingToPc = false;
   MobilePushResult? _pushResult;
 
@@ -82,7 +81,6 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
     final r = widget.initialRecord;
     _noteCtrl = TextEditingController(text: r.note);
     _lastSavedNote = r.note.trim();
-    _showRawData = r.documentType == DocumentType.barcode;
 
     if (widget.autoPushToPc && _canPushToPc) {
       _pushToPc();
@@ -282,16 +280,12 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
     final isBarcode = r.documentType == DocumentType.barcode;
 
     final Color accent;
-    final IconData headerIcon;
     if (isPassport) {
       accent = const Color(0xFF0369A1);
-      headerIcon = Icons.menu_book_rounded;
     } else if (isBarcode) {
       accent = const Color(0xFF7C3AED);
-      headerIcon = Icons.qr_code_2_rounded;
     } else {
       accent = const Color(0xFF0F766E);
-      headerIcon = Icons.badge_rounded;
     }
 
     final timeStr = DateFormat('dd/MM/yyyy HH:mm:ss').format(r.scannedAt);
@@ -325,204 +319,130 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
             ),
           ],
         ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
-        children: [
-          // Summary Hero Card
-          Container(
-            padding: const EdgeInsets.all(18),
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                colors: [accent, accent.withValues(alpha: 0.82)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              borderRadius: BorderRadius.circular(20),
-              boxShadow: [
-                BoxShadow(
-                  color: accent.withValues(alpha: 0.25),
-                  blurRadius: 14,
-                  offset: const Offset(0, 6),
+        body: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+          children: [
+            if (_canPushToPc) ...[
+              _buildPcPushCard(accent),
+              const SizedBox(height: 12),
+            ],
+            if (widget.isDuplicateToday) ...[
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF1F5F9),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
                 ),
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+                child: const Row(
                   children: [
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.2),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Icon(headerIcon, color: Colors.white, size: 24),
+                    Icon(
+                      Icons.info_outline_rounded,
+                      size: 17,
+                      color: Color(0xFF475569),
                     ),
-                    const SizedBox(width: 12),
+                    SizedBox(width: 8),
                     Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
+                      child: Text(
+                        'Đã quét hôm nay • Không tính trùng',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF334155),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
+
+            // Read-only Scanned Details Card (1 info per full-width row)
+            Card(
+              elevation: 0,
+              color: Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+                side: BorderSide(color: Colors.grey.shade200),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Icon(
-                                widget.isDuplicateToday
-                                    ? Icons.info_rounded
-                                    : Icons.check_circle_rounded,
-                                color: Colors.white,
-                                size: 16,
+                              Text(
+                                isBarcode
+                                    ? 'Thông tin mã vạch / QR'
+                                    : 'Thông tin giấy tờ',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 15,
+                                  color: Color(0xFF0F172A),
+                                ),
                               ),
-                              const SizedBox(width: 5),
-                              Expanded(
-                                child: Text(
-                                  widget.isDuplicateToday
-                                      ? 'Đã quét hôm nay • Không tính trùng'
-                                      : (widget.autoSaved
-                                          ? 'Quét thành công • Đã lưu lịch sử'
-                                          : (widget.isEditingExisting
-                                              ? r.documentType.label
-                                              : 'Nhận diện thành công')),
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w600,
-                                    fontSize: 13,
-                                  ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${r.documentType.label} • $timeStr',
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  color: Color(0xFF64748B),
                                 ),
                               ),
                             ],
                           ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '${r.scanSource.label} • $timeStr',
-                            style: TextStyle(
-                              color: Colors.white.withValues(alpha: 0.85),
-                              fontSize: 11.5,
-                            ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
                           ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  r.fullName.isNotEmpty ? r.fullName : r.documentNumber,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 20,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 0.2,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    _HeroChip(
-                      icon: Icons.numbers_rounded,
-                      text: r.documentNumber,
-                    ),
-                    if (r.dateOfBirth.isNotEmpty)
-                      _HeroChip(
-                        icon: Icons.cake_outlined,
-                        text: r.dateOfBirth,
-                      ),
-                    if (r.gender.isNotEmpty)
-                      _HeroChip(
-                        icon: Icons.wc_rounded,
-                        text: r.gender,
-                      ),
-                    if (!isBarcode && r.nationality.isNotEmpty)
-                      _HeroChip(
-                        icon: Icons.public_rounded,
-                        text: r.nationality,
-                      ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-
-          if (_canPushToPc) ...[
-            const SizedBox(height: 12),
-            _buildPcPushCard(accent),
-          ],
-
-          const SizedBox(height: 14),
-
-          // Read-only Scanned Details Card (1 info per full-width row)
-          Card(
-            elevation: 0,
-            color: Colors.white,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(18),
-              side: BorderSide(color: Colors.grey.shade200),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          isBarcode
-                              ? 'Thông tin mã vạch / QR'
-                              : 'Thông tin giấy tờ',
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 15,
-                            color: Color(0xFF0F172A),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF1F5F9),
+                            borderRadius: BorderRadius.circular(8),
                           ),
-                        ),
-                      ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF1F5F9),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: const Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.lock_outline_rounded,
-                              size: 13,
-                              color: Color(0xFF64748B),
-                            ),
-                            SizedBox(width: 4),
-                            Text(
-                              'Chỉ đọc',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.lock_outline_rounded,
+                                size: 13,
                                 color: Color(0xFF64748B),
                               ),
-                            ),
-                          ],
+                              SizedBox(width: 4),
+                              Text(
+                                'Chỉ đọc',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFF64748B),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    for (int i = 0; i < infoItems.length; i++) ...[
+                      if (i > 0)
+                        const Divider(height: 1, color: Color(0xFFF1F5F9)),
+                      _buildInfoRow(
+                        item: infoItems[i],
+                        accent: accent,
                       ),
                     ],
-                  ),
-                  const SizedBox(height: 10),
-                  for (int i = 0; i < infoItems.length; i++) ...[
-                    if (i > 0)
-                      const Divider(height: 1, color: Color(0xFFF1F5F9)),
-                    _buildInfoRow(
-                      item: infoItems[i],
-                      accent: accent,
-                    ),
                   ],
-                ],
+                ),
               ),
             ),
-          ),
 
           const SizedBox(height: 12),
 
@@ -610,62 +530,9 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
               ),
             ),
           ),
-
-          if (r.rawData.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Card(
-              elevation: 0,
-              color: Colors.white,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(16),
-                side: BorderSide(color: Colors.grey.shade200),
-              ),
-              child: Column(
-                children: [
-                  ListTile(
-                    leading: const Icon(Icons.code_rounded, size: 20),
-                    title: const Text(
-                      'Dữ liệu gốc trong mã',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 14,
-                      ),
-                    ),
-                    trailing: Icon(
-                      _showRawData
-                          ? Icons.keyboard_arrow_up_rounded
-                          : Icons.keyboard_arrow_down_rounded,
-                    ),
-                    onTap: () => setState(() => _showRawData = !_showRawData),
-                  ),
-                  if (_showRawData)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                      child: Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF0F172A),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: SelectableText(
-                          r.rawData,
-                          style: const TextStyle(
-                            fontFamily: 'monospace',
-                            fontSize: 12,
-                            color: Color(0xFF99F6E4),
-                            height: 1.4,
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ],
         ],
       ),
-        bottomNavigationBar: SafeArea(
+      bottomNavigationBar: SafeArea(
           child: Container(
             padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
             decoration: BoxDecoration(
@@ -1000,40 +867,4 @@ class _InfoItem {
   final String value;
   final IconData icon;
   final bool bold;
-}
-
-class _HeroChip extends StatelessWidget {
-  const _HeroChip({required this.icon, required this.text});
-  final IconData icon;
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.18),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 14, color: Colors.white),
-          const SizedBox(width: 5),
-          Flexible(
-            child: Text(
-              text,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 12.5,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 }

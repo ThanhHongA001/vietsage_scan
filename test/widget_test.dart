@@ -473,6 +473,7 @@ Có giá trị đến: 14/06/2032
           address: 'Số 10 Kim Mã, Ba Đình, Hà Nội',
           issueDate: '15/05/2022',
           note: 'Phòng 205',
+          rawData: '001090012345|012345678|Nguyễn Văn An|01021990|Nam|...|15052022',
           scannedAt: DateTime(2026, 12, 8, 20, 30),
         );
 
@@ -486,10 +487,11 @@ Có giá trị đến: 14/06/2032
           ),
         );
 
-        // Document info card has zero editable TextFields (read-only).
-        expect(find.byType(TextField), findsNothing);
+        // Top hero box and raw data card are hidden.
         expect(find.text('Thông tin giấy tờ'), findsOneWidget);
         expect(find.textContaining('có thể chỉnh sửa'), findsNothing);
+        expect(find.text('Quét thành công • Đã lưu lịch sử'), findsNothing);
+        expect(find.text('Dữ liệu gốc trong mã'), findsNothing);
 
         // Permanent residence is completely hidden.
         expect(find.text('Nơi thường trú'), findsNothing);
@@ -511,6 +513,7 @@ Có giá trị đến: 14/06/2032
         );
         expect(find.text('Số CMND cũ'), findsOneWidget);
         expect(find.text('Ngày cấp'), findsOneWidget);
+        expect(find.text('Dữ liệu gốc trong mã'), findsNothing);
 
         // Only 1 editable TextField exists on the screen: the hotel Note field.
         expect(find.byType(TextField), findsOneWidget);
