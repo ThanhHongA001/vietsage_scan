@@ -45,6 +45,8 @@ class _ScannerScreenState extends State<ScannerScreen>
   late final TextRecognizer _textRecognizer;
   late final AnimationController _laserController;
 
+  static const int _autoCaptureTimeoutSeconds = 15;
+
   bool _isInitializing = true;
   bool _isCameraInitInProgress = false;
   bool _isRequestingPermission = false;
@@ -53,9 +55,12 @@ class _ScannerScreenState extends State<ScannerScreen>
   bool _isProcessingFrame = false;
   bool _isResultScreenOpen = false;
   bool _isPickingImage = false;
+  bool _isCapturingPhoto = false;
+  int _scanIdleSeconds = 0;
   String? _errorMessage;
   String? _liveNotice;
   Timer? _noticeTimer;
+  Timer? _autoCaptureTicker;
 
   DateTime _lastFrameAnalyzedAt = DateTime.fromMillisecondsSinceEpoch(0);
   String? _lastScannedKey;
@@ -110,11 +115,49 @@ class _ScannerScreenState extends State<ScannerScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _noticeTimer?.cancel();
+    _stopAutoCaptureTimer();
     _laserController.dispose();
     _disposeCamera();
     _barcodeScanner.close();
     _textRecognizer.close();
     super.dispose();
+  }
+
+  void _startAutoCaptureTimer() {
+    _autoCaptureTicker?.cancel();
+    _scanIdleSeconds = 0;
+    _autoCaptureTicker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted ||
+          !widget.isActive ||
+          _isResultScreenOpen ||
+          _isPickingImage ||
+          _isCapturingPhoto ||
+          _cameraController == null ||
+          !_cameraController!.value.isInitialized) {
+        return;
+      }
+
+      _scanIdleSeconds++;
+      if (_scanIdleSeconds >= _autoCaptureTimeoutSeconds) {
+        _scanIdleSeconds = 0;
+        _captureAndAnalyzeStillPhoto(isAutomatic: true);
+      } else if (_scanIdleSeconds >= _autoCaptureTimeoutSeconds - 5) {
+        setState(() {});
+      }
+    });
+  }
+
+  void _stopAutoCaptureTimer() {
+    _autoCaptureTicker?.cancel();
+    _autoCaptureTicker = null;
+    _scanIdleSeconds = 0;
+  }
+
+  void _resetAutoCaptureCountdown() {
+    if (_scanIdleSeconds != 0) {
+      _scanIdleSeconds = 0;
+      if (mounted) setState(() {});
+    }
   }
 
   Future<void> _initCamera() async {
@@ -195,11 +238,13 @@ class _ScannerScreenState extends State<ScannerScreen>
       _cameraController = controller;
 
       await controller.startImageStream(_onCameraFrame);
+      _startAutoCaptureTimer();
 
       if (mounted) {
         setState(() {
           _isInitializing = false;
           _torchOn = false;
+          _scanIdleSeconds = 0;
         });
       }
     } catch (e) {
@@ -216,6 +261,7 @@ class _ScannerScreenState extends State<ScannerScreen>
   }
 
   Future<void> _disposeCamera() async {
+    _stopAutoCaptureTimer();
     final ctrl = _cameraController;
     _cameraController = null;
     if (ctrl != null) {
@@ -244,6 +290,7 @@ class _ScannerScreenState extends State<ScannerScreen>
         _isResultScreenOpen ||
         _isProcessingFrame ||
         _isPickingImage ||
+        _isCapturingPhoto ||
         _cameraController == null ||
         _cameraDescription == null) {
       return;
@@ -295,6 +342,7 @@ class _ScannerScreenState extends State<ScannerScreen>
   Future<ScanRecord?> _analyzeInputImage(
     InputImage inputImage, {
     required bool isLiveStream,
+    bool fromGallery = false,
   }) async {
     Barcode? fallbackBarcode;
 
@@ -306,9 +354,9 @@ class _ScannerScreenState extends State<ScannerScreen>
 
       final result = CccdQrParser.parse(raw);
       if (result.status == CccdQrStatus.success && result.record != null) {
-        return isLiveStream
-            ? result.record
-            : result.record!.copyWith(scanSource: ScanSource.gallery);
+        return fromGallery
+            ? result.record!.copyWith(scanSource: ScanSource.gallery)
+            : result.record;
       } else if (result.status == CccdQrStatus.vneidEncryptedQr &&
           result.message != null) {
         _showLiveNotice(result.message!);
@@ -329,7 +377,9 @@ class _ScannerScreenState extends State<ScannerScreen>
       );
       if (mrzRecord != null) {
         if (!isLiveStream) {
-          return mrzRecord.copyWith(scanSource: ScanSource.gallery);
+          return fromGallery
+              ? mrzRecord.copyWith(scanSource: ScanSource.gallery)
+              : mrzRecord;
         }
         final sig = '${mrzRecord.documentNumber}|${mrzRecord.fullName}';
         if (_pendingMrzSignature == sig) {
@@ -357,7 +407,9 @@ class _ScannerScreenState extends State<ScannerScreen>
       final ocrRecord = VneidOcrParser.parseFromOcrText(recognized.text);
       if (ocrRecord != null) {
         if (!isLiveStream) {
-          return ocrRecord.copyWith(scanSource: ScanSource.gallery);
+          return fromGallery
+              ? ocrRecord.copyWith(scanSource: ScanSource.gallery)
+              : ocrRecord;
         }
         final sig = '${ocrRecord.documentNumber}|${ocrRecord.fullName}';
         if (_pendingOcrSignature == sig) {
@@ -376,7 +428,7 @@ class _ScannerScreenState extends State<ScannerScreen>
         return DocumentAnalyzer.buildGenericBarcodeRecord(
           raw: raw,
           format: fallbackBarcode.format,
-          isLiveStream: isLiveStream,
+          isLiveStream: !fromGallery,
         );
       }
     }
@@ -384,10 +436,100 @@ class _ScannerScreenState extends State<ScannerScreen>
     return null;
   }
 
+  /// Auto-captures a high-resolution still photo when live scanning hasn't
+  /// decoded a document within 15 seconds (or when triggered manually), then
+  /// runs full QR + MRZ + VNeID OCR on the sharp captured image.
+  Future<void> _captureAndAnalyzeStillPhoto({required bool isAutomatic}) async {
+    final ctrl = _cameraController;
+    if (_isCapturingPhoto ||
+        _isResultScreenOpen ||
+        _isPickingImage ||
+        ctrl == null ||
+        !ctrl.value.isInitialized) {
+      return;
+    }
+
+    setState(() {
+      _isCapturingPhoto = true;
+      _scanIdleSeconds = 0;
+    });
+
+    File? tempFile;
+    ScanRecord? detectedRecord;
+    try {
+      if (ctrl.value.isStreamingImages) {
+        await ctrl.stopImageStream();
+      }
+      int waitCycles = 0;
+      while (_isProcessingFrame && waitCycles < 15) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        waitCycles++;
+      }
+
+      if (!mounted || !widget.isActive || _cameraController != ctrl) return;
+
+      await HapticFeedback.lightImpact();
+      final xfile = await ctrl.takePicture();
+      tempFile = File(xfile.path);
+
+      final inputImage = InputImage.fromFilePath(xfile.path);
+      detectedRecord = await _analyzeInputImage(
+        inputImage,
+        isLiveStream: false,
+        fromGallery: false,
+      );
+    } catch (e) {
+      debugPrint('VietSageScan still photo capture error: $e');
+      if (mounted) {
+        _showLiveNotice('Không thể chụp ảnh hỗ trợ lúc này, đang tiếp tục quét...');
+      }
+    } finally {
+      if (tempFile != null) {
+        try {
+          if (await tempFile.exists()) {
+            await tempFile.delete();
+          }
+        } catch (_) {}
+      }
+
+      if (mounted &&
+          widget.isActive &&
+          _cameraController == ctrl &&
+          ctrl.value.isInitialized &&
+          !ctrl.value.isStreamingImages) {
+        try {
+          await ctrl.startImageStream(_onCameraFrame);
+        } catch (e) {
+          debugPrint('VietSageScan restart image stream error: $e');
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          _isCapturingPhoto = false;
+          _scanIdleSeconds = 0;
+        });
+      }
+    }
+
+    if (!mounted || !widget.isActive) return;
+
+    if (detectedRecord != null) {
+      await _handleScanDetected(detectedRecord);
+    } else {
+      _showLiveNotice(
+        isAutomatic
+            ? 'Đã tự chụp ảnh sau 15s nhưng chưa đọc được mã. Hãy đưa rõ giấy tờ vào khung!'
+            : 'Chưa đọc được mã trong ảnh vừa chụp. Hãy giữ chắc tay và thử lại!',
+      );
+    }
+  }
+
   /// Auto-saves every new scan straight into SQLite history (at most once per
   /// document per calendar day), then opens the detail screen.
   Future<void> _handleScanDetected(ScanRecord record) async {
     _isResultScreenOpen = true;
+    _resetAutoCaptureCountdown();
     await HapticFeedback.heavyImpact();
     SystemSound.play(SystemSoundType.click);
 
@@ -433,6 +575,7 @@ class _ScannerScreenState extends State<ScannerScreen>
     );
     _lastScannedAt = DateTime.now();
     _isResultScreenOpen = false;
+    _resetAutoCaptureCountdown();
 
     if (updated != null) {
       widget.onRecordSaved();
@@ -473,7 +616,11 @@ class _ScannerScreenState extends State<ScannerScreen>
       if (picked == null) return;
 
       final inputImage = InputImage.fromFilePath(picked.path);
-      final record = await _analyzeInputImage(inputImage, isLiveStream: false);
+      final record = await _analyzeInputImage(
+        inputImage,
+        isLiveStream: false,
+        fromGallery: true,
+      );
       if (record != null) {
         await _handleScanDetected(record);
       } else if (mounted) {
@@ -487,15 +634,22 @@ class _ScannerScreenState extends State<ScannerScreen>
         );
       }
     } finally {
-      if (mounted) setState(() => _isPickingImage = false);
+      if (mounted) {
+        setState(() {
+          _isPickingImage = false;
+          _scanIdleSeconds = 0;
+        });
+      }
     }
   }
 
   Future<void> _openRecentScans() async {
     if (_isResultScreenOpen) return;
     _isResultScreenOpen = true;
+    _resetAutoCaptureCountdown();
     final changed = await RecentScansScreen.open(context);
     _isResultScreenOpen = false;
+    _resetAutoCaptureCountdown();
     if (changed == true) {
       widget.onRecordSaved();
     }
@@ -842,50 +996,117 @@ class _ScannerScreenState extends State<ScannerScreen>
     );
   }
 
-  /// Bottom action dock: Gallery, Flash, and Recent QR.
+  /// Bottom action dock: Gallery, High-Res Capture, Flash, and Recent QR, plus
+  /// live auto-capture status pill after 10s of scanning without a match.
   Widget _buildBottomControls({required bool isCameraReady}) {
+    final remaining = (_autoCaptureTimeoutSeconds - _scanIdleSeconds).clamp(
+      1,
+      _autoCaptureTimeoutSeconds,
+    );
+    final showCountdown =
+        isCameraReady && !_isCapturingPhoto && _scanIdleSeconds >= 10;
+
     return Positioned(
       left: 16,
       right: 16,
       bottom: 20,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.64),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(
-            color: Colors.white.withValues(alpha: 0.16),
-          ),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [
-            Expanded(
-              child: _BottomActionItem(
-                icon: Icons.photo_library_rounded,
-                label: 'Thư viện ảnh',
-                onTap: _scanFromGallery,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_isCapturingPhoto || showCountdown) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.72),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                  color: const Color(0xFF2DD4BF).withValues(alpha: 0.55),
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (_isCapturingPhoto)
+                    const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Color(0xFF2DD4BF),
+                      ),
+                    )
+                  else
+                    const Icon(
+                      Icons.camera_alt_rounded,
+                      size: 15,
+                      color: Color(0xFF2DD4BF),
+                    ),
+                  const SizedBox(width: 8),
+                  Text(
+                    _isCapturingPhoto
+                        ? 'Đang chụp ảnh nét cao để nhận diện...'
+                        : 'Chưa nhận được mã • Tự chụp ảnh sau ${remaining}s',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
               ),
             ),
-            Expanded(
-              child: _BottomActionItem(
-                icon: _torchOn
-                    ? Icons.flash_on_rounded
-                    : Icons.flash_off_rounded,
-                label: _torchOn ? 'Tắt flash' : 'Đèn flash',
-                active: _torchOn,
-                onTap: isCameraReady ? _toggleTorch : null,
-              ),
-            ),
-            Expanded(
-              child: _BottomActionItem(
-                icon: Icons.qr_code_2_rounded,
-                label: 'QR gần đây',
-                onTap: _openRecentScans,
-              ),
-            ),
+            const SizedBox(height: 10),
           ],
-        ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.64),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: Colors.white.withValues(alpha: 0.16),
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                Expanded(
+                  child: _BottomActionItem(
+                    icon: Icons.photo_library_rounded,
+                    label: 'Thư viện',
+                    onTap: _scanFromGallery,
+                  ),
+                ),
+                Expanded(
+                  child: _BottomActionItem(
+                    icon: Icons.camera_alt_rounded,
+                    label: _isCapturingPhoto ? 'Đang chụp' : 'Chụp ảnh',
+                    active: _isCapturingPhoto,
+                    onTap: (isCameraReady && !_isCapturingPhoto)
+                        ? () => _captureAndAnalyzeStillPhoto(isAutomatic: false)
+                        : null,
+                  ),
+                ),
+                Expanded(
+                  child: _BottomActionItem(
+                    icon: _torchOn
+                        ? Icons.flash_on_rounded
+                        : Icons.flash_off_rounded,
+                    label: _torchOn ? 'Tắt flash' : 'Đèn flash',
+                    active: _torchOn,
+                    onTap: isCameraReady ? _toggleTorch : null,
+                  ),
+                ),
+                Expanded(
+                  child: _BottomActionItem(
+                    icon: Icons.qr_code_2_rounded,
+                    label: 'QR gần đây',
+                    onTap: _openRecentScans,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
